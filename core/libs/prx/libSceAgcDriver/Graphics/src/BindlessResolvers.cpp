@@ -150,6 +150,14 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
         if (state->samplerClass == Heap::TableSamplerClass) {
             if ((state->sampler[0] & (1u << 15u)) != 0u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with unnormalized coordinates is not implemented for table images");
             if (((state->sampler[0] >> 29u) & 3u) != 0u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with a min or max reduction is not implemented for table images");
+            const auto guest = DecodeSamplerResource(state->sampler);
+            if (guest.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || guest.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || guest.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
+                for (const auto shift : {0u, 3u, 6u}) {
+                    const auto clamp = (state->sampler[0] >> shift) & 7u;
+                    if (clamp > 3u && clamp != 6u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry using half-border or mirrored-border addressing needs guest border coordinate handling, which is not implemented");
+                }
+                if (guest.borderColor != VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with a border other than transparent black needs texture-format-aware border conversion, which is not implemented");
+            }
         } else if (state->samplerClass != Heap::DirectSamplerClass) {
             throw BindlessKeyRefusal("AGC graphics: a bindless key names the unknown sampler class " + Hex(state->samplerClass));
         }
@@ -180,13 +188,12 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.perUse = texture->IsDepthCopy() || texture->RefreshedPerUse() || resolution.dcc;
     if (state->samplerClass != Heap::NoSamplerClass) {
         const bool table = state->samplerClass == Heap::TableSamplerClass;
-        const bool integerBorder = !table && state->integerBorder;
+        const bool integerBorder = table ? state->integerImage : state->integerBorder;
         auto descriptor = DecodeSamplerResource(state->sampler, false, !table, integerBorder);
         descriptor.compareEnable = state->depthCompare;
         if (table) {
             Sampler::Validate(context, descriptor);
             Require(!Sampler::ReadsOpaqueBlackBorder(descriptor), "a sampler table entry with an opaque black border needs dynamic texture BC-swizzle pairing, which is not implemented");
-            Require(descriptor.addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && descriptor.addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && descriptor.addressModeW != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, "a sampler table entry with a border needs dynamic texture numeric-class pairing, which is not implemented");
             Require(!descriptor.nonSeamlessCube || context.nonSeamlessCubeMap, "a sampler table entry that disables seamless cube filtering needs VK_EXT_non_seamless_cube_map because dynamic texture/sampler pairing is not implemented");
         }
         const bool border = descriptor.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;

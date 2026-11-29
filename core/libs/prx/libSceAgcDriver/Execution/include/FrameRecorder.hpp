@@ -8,6 +8,7 @@
 #include "SceTypes.hpp"
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -25,6 +26,9 @@ namespace AgcDriver {
 class FrameRecorder {
 public:
     static constexpr std::uint64_t DefaultFrames = 10;
+    static constexpr std::uint64_t ForcedDefaultFrames = 3;
+    static constexpr std::uint64_t DefaultDrainStallMs = 3000;
+    static constexpr std::uint64_t ForcedMaxStartAttempts = 60;
     static constexpr std::size_t ReservationHistory = 256;
     static constexpr std::size_t SnapshotPieceBytes = 64u * 1024u * 1024u;
     static constexpr std::uint64_t MinimumFreeBytes = std::uint64_t{4} << 30;
@@ -48,7 +52,7 @@ public:
     static void SetStartIdleWaitForTest(std::function<bool()> wait);
 
 private:
-    enum class State { Waiting, Recording, Done };
+    enum class State { Waiting, Draining, Recording, Done };
 
     struct Range {
         std::uint64_t address = 0;
@@ -60,7 +64,7 @@ private:
         std::uint64_t since = 0;
     };
 
-    FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames);
+    FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames, bool force);
     struct Span {
         std::uint64_t address = 0;
         std::uint64_t bytes = 0;
@@ -74,9 +78,11 @@ private:
     static void collectShaderPages(std::span<const Shader* const> shaders, std::set<std::uint64_t>& blocks, std::set<std::uint64_t>& hostPages);
     void emitShaderDelta(std::span<const Shader* const> shaders);
     void writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const Range> added = {});
-    void frameBoundaryLocked();
+    void frameBoundaryLocked(std::unique_lock<std::mutex>& lock);
     bool triggered();
-    void start();
+    void start(std::unique_lock<std::mutex>& lock);
+    bool drainForStart(std::unique_lock<std::mutex>& lock, std::string& reason);
+    void deferStart(const std::string& reason, std::uint64_t maximum);
     void finish();
     void snapshot(const Range& range);
     void readGuest(std::uint64_t address, std::span<std::byte> bytes);
@@ -93,6 +99,11 @@ private:
     std::uint64_t atBoundary = 0;
     std::uint64_t frames = DefaultFrames;
     bool beforeFirstSubmit = false;
+    bool force = false;
+    double drainMs = 0;
+    std::condition_variable gateChanged;
+    std::uint64_t admissions = 0;
+    std::atomic<std::uint32_t> gateWaiters{0};
     std::mutex mutex;
     State state = State::Waiting;
     std::unique_ptr<FrameCaptureWriter> writer;

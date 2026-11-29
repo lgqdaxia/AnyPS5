@@ -86,6 +86,10 @@ public:
     void WaitForPipelineJournal();
     bool WaitIdleFor(std::chrono::milliseconds timeout);
     bool WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout);
+    void DrainDevice();
+    bool WritesLanded();
+    bool ParkedOnTitle();
+    std::string DescribeUnfinished();
     bool WaitSettledFor(std::chrono::milliseconds timeout);
     void ReleaseSettled();
     bool SettledHeld();

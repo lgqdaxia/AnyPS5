@@ -634,6 +634,44 @@ bool Driver::parkedOnTitle() const {
     return count != 0 && slotsHeldStill(std::span<const HeldSlot>(held.data(), count));
 }
 
+void Driver::DrainDevice() {
+    require(!onWorkerThread(), "worker cannot drain the device");
+    std::lock_guard gpuLock(GuestMemory::GpuMutex());
+    if (const auto localDevice = device.Load()) localDevice->WaitIdle();
+}
+
+bool Driver::ParkedOnTitle() {
+    std::lock_guard lock(mutex);
+    return completed < accepted && parkedOnTitle();
+}
+
+bool Driver::WritesLanded() {
+    std::lock_guard lock(mutex);
+    return queue0Uncommitted.empty() && !DrawPipeline::Queue0().Busy() && !DrawFinisher::Busy() && !completionsPending() && !Graphics::Recorder::QueuedLabelsPending();
+}
+
+std::string Driver::DescribeUnfinished() {
+    std::lock_guard lock(mutex);
+    std::string text;
+    char line[160];
+    for (const auto& [queue, worker] : workers) {
+        const auto& slot = awaitedSlots[queue == 0 ? 0 : queue - 0x20 + 1];
+        const auto awaited = slot.address.load(std::memory_order_acquire);
+        const auto fields = awaited != 0 ? readAwaited(slot, awaited) : std::nullopt;
+        if (worker.pending.empty() && awaited == 0) continue;
+        if (fields) {
+            std::snprintf(line, sizeof(line), "queue 0x%x holds %zu pending and waits on 0x%llx (reference 0x%llx, mask 0x%llx, memory 0x%llx%s); ", queue, worker.pending.size(), static_cast<unsigned long long>(awaited),
+                          static_cast<unsigned long long>(fields->reference), static_cast<unsigned long long>(fields->mask),
+                          static_cast<unsigned long long>(Pm4::LoadLabel(awaited, (fields->shape >> 32u) == 8 ? 8 : 4)), awaitsTitle(awaited) ? ", nothing in the driver writes it" : ", the driver may write it");
+        } else {
+            std::snprintf(line, sizeof(line), "queue 0x%x holds %zu pending and is running; ", queue, worker.pending.size());
+        }
+        text += line;
+    }
+    std::snprintf(line, sizeof(line), "running workers %u, uncommitted queue 0 completions %zu, completions pending %d, flips ahead %u", runningWorkers.load(std::memory_order_acquire), queue0Uncommitted.size(), completionsPending() ? 1 : 0, flipsAhead.load(std::memory_order_acquire));
+    return text + line;
+}
+
 void Driver::noteAwaitingTitle(std::uint32_t queue, std::uint64_t awaited) {
     if (queue != 0 || flipHolders.load(std::memory_order_acquire) == 0 || queue0AwaitsTitle.load(std::memory_order_acquire) || !awaitsTitle(awaited)) return;
     std::lock_guard lock(mutex);

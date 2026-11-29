@@ -142,15 +142,16 @@ FrameRecorder* FrameRecorder::Active() {
         if (directory == nullptr || *directory == '\0') return nullptr;
         const char* trigger = std::getenv("APS5_FRAME_CAPTURE_TRIGGER");
         const auto atBoundary = readNumber(std::getenv("APS5_FRAME_CAPTURE_AT_FLIP"), 0);
-        const auto frames = readNumber(std::getenv("APS5_FRAME_CAPTURE_FRAMES"), DefaultFrames);
+        const bool force = readNumber(std::getenv("APS5_FRAME_CAPTURE_FORCE"), 0) != 0;
+        const auto frames = readNumber(std::getenv("APS5_FRAME_CAPTURE_FRAMES"), force ? ForcedDefaultFrames : DefaultFrames);
         if (frames == 0) throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_FRAMES must be at least 1");
-        return new FrameRecorder(directory, trigger != nullptr ? trigger : "", atBoundary, frames);
+        return new FrameRecorder(directory, trigger != nullptr ? trigger : "", atBoundary, frames, force);
     }();
     return recorder;
 }
 
-FrameRecorder::FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames)
-    : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary), frames(frames), beforeFirstSubmit(readNumber(std::getenv("APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT"), 0) != 0), origin(std::chrono::steady_clock::now()) {}
+FrameRecorder::FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames, bool force)
+    : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary), frames(frames), beforeFirstSubmit(readNumber(std::getenv("APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT"), 0) != 0), force(force), origin(std::chrono::steady_clock::now()) {}
 
 FrameCall FrameRecorder::make(FrameCallKind kind) {
     FrameCall call;
@@ -223,7 +224,7 @@ void FrameRecorder::ReserveEopFlip(const FlipInfo& info, std::uint32_t token) {
     auto call = make(FrameCallKind::ReserveEopFlip);
     call.values = {info.handle, flipValue(info.index), info.mode, flipValue(info.argument), token};
     std::lock_guard lock(mutex);
-    if (state == State::Waiting) {
+    if (state == State::Waiting || state == State::Draining) {
         call.ordinal = ++ordinal;
         reservations.push_back(std::move(call));
         if (reservations.size() > ReservationHistory) reservations.pop_front();
@@ -278,9 +279,25 @@ void FrameRecorder::writeReferenceFrames() {
 
 void FrameRecorder::record(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders, const std::function<void()>& accept) {
     std::unique_lock lock(mutex);
+    if (accept && !prologueCall && state == State::Draining) {
+        ++gateWaiters;
+        gateChanged.wait(lock, [&] { return state != State::Draining || admissions != 0; });
+        --gateWaiters;
+        if (state == State::Draining) {
+            --admissions;
+            unrecordedAccepts.fetch_add(1, std::memory_order_relaxed);
+            lock.unlock();
+            struct Admitted {
+                std::atomic<std::uint64_t>& count;
+                ~Admitted() { count.fetch_sub(1, std::memory_order_release); }
+            } admitted{unrecordedAccepts};
+            accept();
+            return;
+        }
+    }
     if (accept && state == State::Waiting && beforeFirstSubmit && call.kind == FrameCallKind::Submit &&
         boundaries == 0 && atBoundary == 0 && unrecordedAccepts.load(std::memory_order_acquire) == 0 &&
-        DriverDetail::Driver::Get().SerialProgress().first == 0 && (trigger.empty() || triggered())) start();
+        DriverDetail::Driver::Get().SerialProgress().first == 0 && (trigger.empty() || triggered())) start(lock);
     if (accept && !prologueCall && state != State::Recording) {
         unrecordedAccepts.fetch_add(1, std::memory_order_relaxed);
         lock.unlock();
@@ -296,7 +313,7 @@ void FrameRecorder::record(FrameCall call, bool prologueCall, std::span<const Sh
 }
 
 void FrameRecorder::recordLocked(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders) {
-    if (state == State::Waiting) {
+    if (state == State::Waiting || state == State::Draining) {
         if (!prologueCall) return;
         std::set<std::uint64_t> blocks;
         collectShaderPages(shaders, blocks, prologueHostPages);
@@ -315,24 +332,24 @@ void FrameRecorder::recordLocked(FrameCall call, bool prologueCall, std::span<co
 }
 
 void FrameRecorder::FrameBoundary() {
-    std::lock_guard lock(mutex);
-    frameBoundaryLocked();
+    std::unique_lock lock(mutex);
+    frameBoundaryLocked(lock);
 }
 
-void FrameRecorder::frameBoundaryLocked() {
+void FrameRecorder::frameBoundaryLocked(std::unique_lock<std::mutex>& lock) {
     ++boundaries;
     if (state == State::Recording) {
         if (++recordedFrames >= frames) finish();
         return;
     }
-    if (state == State::Waiting && triggered()) start();
+    if (state == State::Waiting && triggered()) start(lock);
 }
 
 void FrameRecorder::RewindTailFlips(std::uint64_t flips) {
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex);
     while (rewindTailFlips < flips) {
         ++rewindTailFlips;
-        frameBoundaryLocked();
+        frameBoundaryLocked(lock);
     }
 }
 
@@ -583,19 +600,97 @@ void FrameRecorder::SetStartIdleWaitForTest(std::function<bool()> wait) {
     startIdleWaitForTest = std::move(wait);
 }
 
-void FrameRecorder::start() {
-    constexpr std::uint64_t MaxStartAttempts = 600;
+void FrameRecorder::deferStart(const std::string& reason, std::uint64_t maximum) {
     constexpr std::uint64_t WaitingReportEvery = 50;
+    if (startAttempts >= maximum) {
+        if (force) std::fprintf(stderr, "[frame-capture] giving up the forced start after %llu frame boundaries: %s\n", static_cast<unsigned long long>(startAttempts), reason.c_str());
+        else std::fprintf(stderr, "[frame-capture] giving up: the driver was not idle, or a guest call was still being accepted, at all of %llu frame boundaries\n", static_cast<unsigned long long>(startAttempts));
+        state = State::Done;
+    } else if (force) {
+        std::fprintf(stderr, "[frame-capture] the forced start did not drain the driver at frame boundary %llu (attempt %llu of up to %llu): %s\n", static_cast<unsigned long long>(boundaries),
+                static_cast<unsigned long long>(startAttempts), static_cast<unsigned long long>(maximum), reason.c_str());
+    } else if (startAttempts == 1 || startAttempts % WaitingReportEvery == 0) {
+        std::fprintf(stderr, "[frame-capture] waiting to start the capture: the driver was not idle, or a guest call was still being accepted, at %llu of up to %llu frame boundaries\n",
+                static_cast<unsigned long long>(startAttempts), static_cast<unsigned long long>(maximum));
+    }
+}
+
+bool FrameRecorder::drainForStart(std::unique_lock<std::mutex>& lock, std::string& reason) {
+    constexpr auto AdmitAfterParked = std::chrono::milliseconds(5);
+    constexpr auto AdmitAfterQuiet = std::chrono::milliseconds(500);
+    static const auto window = std::chrono::milliseconds(readNumber(std::getenv("APS5_FRAME_CAPTURE_FORCE_DRAIN_MS"), DefaultDrainStallMs));
+    auto& driver = DriverDetail::Driver::Get();
+    const auto began = std::chrono::steady_clock::now();
+    auto progress = driver.SerialProgress();
+    auto accepting = unrecordedAccepts.load(std::memory_order_acquire);
+    auto changedAt = began;
+    admissions = 0;
+    lock.unlock();
+    const struct Relock {
+        std::unique_lock<std::mutex>& lock;
+        ~Relock() {
+            if (!lock.owns_lock()) lock.lock();
+        }
+    } relock{lock};
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto accepts = unrecordedAccepts.load(std::memory_order_acquire);
+        const auto serials = driver.SerialProgress();
+        const bool finished = accepts == 0 && serials.second >= serials.first;
+        if (finished) {
+            driver.DrainDevice();
+            lock.lock();
+            const auto after = driver.SerialProgress();
+            if (admissions == 0 && unrecordedAccepts.load(std::memory_order_acquire) == 0 && after.second >= after.first && driver.WritesLanded()) {
+                drainMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+                return true;
+            }
+            lock.unlock();
+        }
+        if (serials != progress || accepts != accepting) {
+            progress = serials;
+            accepting = accepts;
+            changedAt = now;
+        } else if (now - changedAt >= window) {
+            reason = "no submission finished for " + std::to_string(window.count()) + " ms with " + std::to_string(serials.first - serials.second) + " of " + std::to_string(serials.first) + " accepted submissions unfinished, " +
+                     std::to_string(accepts) + " guest calls still being accepted and " + std::to_string(gateWaiters.load(std::memory_order_acquire)) + " held at the gate; " + driver.DescribeUnfinished();
+            return false;
+        } else if (!finished && accepts == 0 && gateWaiters.load(std::memory_order_acquire) != 0 &&
+                   (now - changedAt >= AdmitAfterQuiet || (now - changedAt >= AdmitAfterParked && driver.ParkedOnTitle()))) {
+            {
+                std::lock_guard admit(mutex);
+                if (admissions == 0 && gateWaiters.load(std::memory_order_acquire) != 0) ++admissions;
+            }
+            gateChanged.notify_one();
+            changedAt = now;
+        }
+        if (finished) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        else driver.WaitIdleFor(std::chrono::milliseconds(1));
+    }
+}
+
+void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
+    constexpr std::uint64_t MaxStartAttempts = 600;
     ++startAttempts;
     auto& driver = DriverDetail::Driver::Get();
-    if (unrecordedAccepts.load(std::memory_order_acquire) != 0 || !(startIdleWaitForTest ? startIdleWaitForTest() : driver.WaitIdleUnlessTitleWaitsFor(std::chrono::seconds(10)))) {
-        if (startAttempts >= MaxStartAttempts) {
-            std::fprintf(stderr, "[frame-capture] giving up: the driver was not idle, or a guest call was still being accepted, at all of %llu frame boundaries\n", static_cast<unsigned long long>(startAttempts));
-            state = State::Done;
-        } else if (startAttempts == 1 || startAttempts % WaitingReportEvery == 0) {
-            std::fprintf(stderr, "[frame-capture] waiting to start the capture: the driver was not idle, or a guest call was still being accepted, at %llu of up to %llu frame boundaries\n",
-                    static_cast<unsigned long long>(startAttempts), static_cast<unsigned long long>(MaxStartAttempts));
+    const struct Release {
+        FrameRecorder& recorder;
+        ~Release() {
+            if (recorder.state == State::Draining) recorder.state = State::Waiting;
+            recorder.admissions = 0;
+            recorder.gateChanged.notify_all();
         }
+    } release{*this};
+    if (force) {
+        state = State::Draining;
+        std::string reason;
+        if (!drainForStart(lock, reason)) {
+            state = State::Waiting;
+            deferStart(reason, ForcedMaxStartAttempts);
+            return;
+        }
+    } else if (unrecordedAccepts.load(std::memory_order_acquire) != 0 || !(startIdleWaitForTest ? startIdleWaitForTest() : driver.WaitIdleUnlessTitleWaitsFor(std::chrono::seconds(10)))) {
+        deferStart({}, MaxStartAttempts);
         return;
     }
     rewindTailFlips = std::max(rewindTailFlips, driver.RewindTailFlips());
@@ -654,6 +749,7 @@ void FrameRecorder::start() {
     recordedFrames = 0;
     std::fprintf(stderr, "[frame-capture] started at frame boundary %llu: %zu ranges, %.1f MiB snapshot in %.1f s\n", static_cast<unsigned long long>(boundaries), ranges.size(),
                  static_cast<double>(snapshotBytes) / (1024.0 * 1024.0), std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count());
+    if (force) std::fprintf(stderr, "[frame-capture] the forced start held new submissions and drained the driver in %.1f ms\n", drainMs);
 }
 
 void FrameRecorder::finish() {
@@ -687,6 +783,7 @@ std::string FrameRecorder::header() const {
     text += ",\"ranges\":" + std::to_string(ranges.size()) + ",\"late_ranges\":" + std::to_string(lateRanges) + ",\"snapshot_bytes\":" + std::to_string(snapshotBytes) + ",\"unreadable_bytes\":" + std::to_string(unreadableBytes) + ",\"host_only_sample_bytes\":" + std::to_string(hostOnlySampleBytes);
     text += ",\"memory_groups\":" + std::to_string(deltaGroups) + ",\"delta_bytes\":" + std::to_string(deltaBytes);
     text += ",\"capture_seconds\":" + std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count());
+    text += std::string(",\"forced\":") + (force ? "true" : "false") + ",\"drain_ms\":" + std::to_string(drainMs) + ",\"start_attempts\":" + std::to_string(startAttempts);
     text += ",\"env\":{";
     bool first = true;
     for (const auto& [name, value] : captureEnvironment()) {

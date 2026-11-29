@@ -487,8 +487,9 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
     } hold{driver};
     auto [accepted, completed] = driver.SerialProgress();
     if (completed < accepted && (!added.empty() || !blocks.empty())) {
-        if (!driver.WaitSettledFor(std::chrono::seconds(10))) {
-            stop("stopped: the GPU work submitted before a memory delta neither finished nor waited for the title within 10 s");
+        static const auto deltaWait = std::chrono::milliseconds(readNumber(std::getenv("APS5_FRAME_CAPTURE_DELTA_WAIT_MS"), 10000));
+        if (!driver.WaitSettledFor(deltaWait)) {
+            stop(("stopped: the GPU work submitted before a memory delta neither finished nor waited for the title within " + std::to_string(deltaWait.count()) + " ms").c_str());
             return;
         }
         std::tie(accepted, completed) = driver.SerialProgress();

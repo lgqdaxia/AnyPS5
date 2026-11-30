@@ -2440,6 +2440,8 @@ ImageResource bindlessInterfaceImage(const ImageResource& image) {
 }
 
 std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& image) {
+    static_assert(sizeof(ImageResource) == 244, "ImageResource changed: update the bindless interface id");
+    static_assert(sizeof(ImageOverwrite) == 136, "ImageOverwrite changed: update the bindless interface id");
     const auto mix = [&](std::uint64_t value) {
         hash ^= value;
         hash *= 0x100000001b3ull;
@@ -2460,6 +2462,25 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix(static_cast<std::uint64_t>(image.packedFormat));
     mix(image.emulatedCompare);
     mix(static_cast<std::uint64_t>(image.tableOperation));
+    mix((image.narrowAtomicCompatible ? 1u : 0u) | (image.volumeArraySampleCompatible ? 2u : 0u) | (image.adjustedSample ? 4u : 0u) | (image.dimensionQueryOnly ? 8u : 0u) | (image.sampledOnly ? 16u : 0u) | (image.convertedSamples ? 32u : 0u) | (image.remappedDepth1D ? 64u : 0u) | (image.gathered ? 128u : 0u));
+    mix((image.layerRowsCompatible ? 1u : 0u) | (image.layerRows ? 2u : 0u) | (image.optionalDescriptor ? 4u : 0u) | (image.volumeGather ? 8u : 0u) | (image.nestedTable ? 16u : 0u) | (image.targetMerge ? 32u : 0u) | (image.overwrite.proved ? 64u : 0u));
+    mix(image.maxArrayLayers);
+    mix(image.overwrite.fullGroups);
+    for (const auto& axis : image.overwrite.axes) {
+        mix(axis.groupAxis);
+        mix(axis.tile);
+        mix(axis.offsetRegister);
+        mix(axis.boundRegister);
+        mix(axis.boundImmediate);
+        mix(axis.maxLane);
+    }
+    for (const auto& range : image.overwrite.ranges) {
+        mix(range.groupAxis);
+        mix(range.scale);
+        mix(static_cast<std::uint32_t>(range.minLane));
+        mix(static_cast<std::uint32_t>(range.maxLane));
+        mix(range.bits);
+    }
     return hash;
 }
 

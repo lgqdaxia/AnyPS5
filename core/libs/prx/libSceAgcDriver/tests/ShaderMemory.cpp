@@ -7226,6 +7226,17 @@ void verifyBindlessHeapLowering() {
     const auto& reg = bindless.result->bindlessTables[0];
     require(reg.base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data())) && reg.records == 4u && reg.stride == 32u, "bindless heap lowering: bindless table registration base, records or stride is wrong");
     require(!reg.uses.empty() && ResourceMaterializer::FindBindlessInterface(reg.uses[0].interfaceId) != nullptr, "bindless heap lowering: bindless table use interfaceId is missing or unregistered");
+    const auto registered = ResourceMaterializer::FindBindlessInterface(reg.uses[0].interfaceId);
+    require(registered->image.table != NoTable && !registered->modes.empty(), "bindless interface ids: the registered interface has no table or no modes");
+    auto gathered = registered->image;
+    gathered.gathered = !gathered.gathered;
+    gathered.maxArrayLayers += 1u;
+    auto layerModes = registered->modes;
+    layerModes.front().layerRows = !layerModes.front().layerRows;
+    const auto gatheredId = ResourceMaterializer::RegisterBindlessInterface(gathered, registered->modes);
+    const auto layerId = ResourceMaterializer::RegisterBindlessInterface(registered->image, layerModes);
+    require(gatheredId != registered->id && layerId != registered->id && gatheredId != layerId, "bindless interface ids: interfaces that differ only in gathered, maxArrayLayers or a mode's layerRows share an id");
+    require(ResourceMaterializer::RegisterBindlessInterface(registered->image, registered->modes) == registered->id, "bindless interface ids: re-registering an identical interface changed its id");
 
     const auto disabledRequest = TableRequest(TableWholeCode, userData);
     const auto disabled = CompileTable(disabledRequest);

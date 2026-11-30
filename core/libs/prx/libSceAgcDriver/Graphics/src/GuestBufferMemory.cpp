@@ -8526,7 +8526,11 @@ std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() 
             part.deviceAddress += cursor - range.begin;
             if (written) {
                 const auto* region = owner(cursor, end);
-                Require(region != nullptr && region->writable && (region->mirror == nullptr || region->mirror->writable), "runtime buffer write has no writable GPU owner");
+                if (region == nullptr || !region->writable || (region->mirror != nullptr && !region->mirror->writable)) {
+                    char text[256];
+                    std::snprintf(text, sizeof(text), "AGC graphics: runtime buffer write at 0x%llx-0x%llx has no writable GPU owner (%s)", static_cast<unsigned long long>(cursor), static_cast<unsigned long long>(end), region == nullptr ? "no owner" : !region->writable ? "the owner is read-only" : "the owner's mirror is read-only");
+                    throw std::runtime_error(text);
+                }
                 part.permissions |= ShaderRecompiler::BdaAbi::Write;
                 if (addressStores && region->mirror != nullptr && region->mirror->heap && region->mirror->resident == nullptr) part.permissions |= ShaderRecompiler::BdaAbi::Masked;
                 if (addressStores && region->mirror != nullptr && region->mirror->heap && region->mirror->resident != nullptr) {

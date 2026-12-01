@@ -53,6 +53,7 @@
 #include "Optimization/include/Optimization/VectorWindowStoreEliminator.hpp"
 #include "Optimization/include/Optimization/ShaderInfoCollector.hpp"
 #include "Optimization/include/Optimization/SrtWalker.hpp"
+#include "Optimization/SrtWalker/SrtTape.hpp"
 #include "Optimization/include/Optimization/SsaBuilder.hpp"
 #include "Optimization/include/Optimization/TessellationLowering.hpp"
 #include "SpirvBackend/include/SpirvBackend/SpirvEmitter.hpp"
@@ -477,7 +478,26 @@ struct EmissionFailure {
 
 constexpr std::size_t ResultMemoSets = 64;
 constexpr std::size_t ResultMemoWays = 16;
-using ResultMemoTable = std::array<ResultMemoEntry, ResultMemoSets * ResultMemoWays>;
+using ResultMemoSet = std::array<ResultMemoEntry, ResultMemoWays>;
+
+struct ResultMemoTable {
+    std::array<std::unique_ptr<ResultMemoSet>, ResultMemoSets> sets;
+};
+
+struct PlanFootprint {
+    std::uint64_t values = 0;
+    std::uint64_t valueCount = 0;
+    std::uint64_t blocks = 0;
+    std::uint64_t controlFlow = 0;
+    std::uint64_t descriptorSources = 0;
+    std::uint64_t memoryInfo = 0;
+    std::uint64_t srtSlots = 0;
+    std::uint64_t compact = 0;
+    std::uint64_t info = 0;
+    std::uint64_t fixed = 0;
+
+    [[nodiscard]] std::uint64_t Total() const { return values + blocks + controlFlow + descriptorSources + memoryInfo + srtSlots + compact + info + fixed; }
+};
 
 struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::mutex mutex;
@@ -488,9 +508,11 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::vector<std::uint32_t> linkedCallFallbacks;
     std::vector<std::uint32_t> splitState;
     std::shared_ptr<const IrResourcePlan> plan;
-    std::vector<std::byte> planKey;
+    std::vector<std::byte> planKeyHead;
+    std::vector<std::byte> planKeyTail;
     std::uint64_t planShaderHash = 0;
     std::uint64_t planBytes = 0;
+    PlanFootprint planFootprint;
     std::uint64_t planUsed = 0;
     bool nanSpeculated = false;
     bool runtimeCaptured = false;
@@ -607,9 +629,49 @@ std::uint64_t resourcePlanBytes(const IrResourcePlan& plan) {
     return total;
 }
 
+bool planFootprintProfiled() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    return profile;
+}
+
+PlanFootprint measurePlan(const IrResourcePlan& plan) {
+    const auto bytes = [](const auto& values) { return static_cast<std::uint64_t>(values.capacity()) * sizeof(values[0]); };
+    PlanFootprint footprint;
+    footprint.valueCount = plan.valueStorage.Size();
+    footprint.values = footprint.valueCount * sizeof(IrValue);
+    for (const auto& value : plan.valueStorage) {
+        if (value.Arguments().capacity() > IrOperands::InlineCapacity) footprint.values += static_cast<std::uint64_t>(value.Arguments().capacity()) * sizeof(IrValue*);
+        footprint.values += bytes(value.OperandUses()) + static_cast<std::uint64_t>(value.PhiBlockCount()) * sizeof(IrBlock*);
+    }
+    footprint.blocks = bytes(plan.blockStorage) + static_cast<std::uint64_t>(plan.blockStorage.size()) * sizeof(IrBlock);
+    for (const auto& block : plan.blockStorage) footprint.blocks += bytes(block->Predecessors()) + bytes(block->Successors());
+    footprint.controlFlow = bytes(plan.controlFlow);
+    for (const auto& block : plan.controlFlow) footprint.controlFlow += bytes(block.successors) + bytes(block.sources) + bytes(block.images) + bytes(block.flatSlots);
+    footprint.descriptorSources = bytes(plan.descriptorSources);
+    for (const auto& source : plan.descriptorSources) {
+        footprint.descriptorSources += bytes(source.requiredBlocks);
+        if (source.tableColumn) footprint.descriptorSources += bytes(source.tableColumn->keyDomains) + bytes(source.tableColumn->pointerHops);
+    }
+    footprint.memoryInfo = bytes(plan.memoryInfo);
+    footprint.srtSlots = bytes(plan.materializationSources) + bytes(plan.srtReads) + bytes(plan.guardedSrtSlots) + bytes(plan.cleanFlatSlots) + bytes(plan.pureFlatSlots);
+    footprint.compact = bytes(plan.compact.values) + bytes(plan.compact.arguments) + bytes(plan.compact.sourceDwords) + bytes(plan.compact.srtReads) + bytes(plan.compact.conditions);
+    const auto& info = plan.info;
+    footprint.info = bytes(info.buffers) + bytes(info.images) + bytes(info.runtimeImageModes) + bytes(info.samplers) + bytes(info.sampledPairs) + bytes(info.inputs) + bytes(info.outputs);
+    for (const auto& modes : info.runtimeImageModes) footprint.info += bytes(modes);
+    footprint.fixed = sizeof(IrResourcePlan) + (plan.tapeSlot != nullptr ? sizeof(SrtTapeSlot) : 0u);
+    return footprint;
+}
+
+std::uint64_t planTapeBytes(const IrResourcePlan& plan) {
+    const auto* slot = plan.tapeSlot.get();
+    if (slot == nullptr || !slot->ready.load(std::memory_order_acquire) || slot->tape == nullptr) return 0;
+    return static_cast<const Detail::SrtTape*>(slot->tape.get())->Bytes();
+}
+
 void holdPlan(SourceEntry& source) {
     auto& plans = resourcePlans();
     source.planBytes = resourcePlanBytes(*source.plan);
+    source.planFootprint = planFootprintProfiled() ? measurePlan(*source.plan) : PlanFootprint{};
     source.planUsed = plans.clock.fetch_add(1, std::memory_order_relaxed) + 1u;
     plans.heldBytes.fetch_add(source.planBytes, std::memory_order_relaxed);
     plans.heldPlans.fetch_add(1, std::memory_order_relaxed);
@@ -624,9 +686,31 @@ std::shared_ptr<const IrResourcePlan> takePlan(SourceEntry& source) {
     return std::exchange(source.plan, nullptr);
 }
 
+bool hasPlanKey(const SourceEntry& source) {
+    return !source.planKeyHead.empty();
+}
+
+void keepPlanKey(SourceEntry& source, std::span<const std::byte> key, std::size_t codeOffset) {
+    const auto code = std::as_bytes(std::span<const std::uint32_t>(source.code));
+    if (codeOffset > key.size() || key.size() - codeOffset < code.size() || !std::ranges::equal(key.subspan(codeOffset, code.size()), code)) throw std::runtime_error("ShaderRecompiler: the resource plan key does not hold the source code where expected");
+    source.planKeyHead.assign(key.begin(), key.begin() + static_cast<std::ptrdiff_t>(codeOffset));
+    source.planKeyTail.assign(key.begin() + static_cast<std::ptrdiff_t>(codeOffset + code.size()), key.end());
+}
+
+void planKeyOf(const SourceEntry& source, std::vector<std::byte>& key) {
+    const auto code = std::as_bytes(std::span<const std::uint32_t>(source.code));
+    key.clear();
+    key.reserve(source.planKeyHead.size() + code.size() + source.planKeyTail.size());
+    key.insert(key.end(), source.planKeyHead.begin(), source.planKeyHead.end());
+    key.insert(key.end(), code.begin(), code.end());
+    key.insert(key.end(), source.planKeyTail.begin(), source.planKeyTail.end());
+}
+
 bool reloadPlan(SourceEntry& source) {
-    if (source.planKey.empty() || !diskPlans()) return false;
-    source.plan = ShaderDiskCache::LoadSharedPlan(source.planKey, source.planShaderHash);
+    if (!hasPlanKey(source) || !diskPlans()) return false;
+    std::vector<std::byte> planKey;
+    planKeyOf(source, planKey);
+    source.plan = ShaderDiskCache::LoadSharedPlan(planKey, source.planShaderHash);
     if (source.plan == nullptr) return false;
     resourcePlans().reloads.fetch_add(1, std::memory_order_relaxed);
     holdPlan(source);
@@ -634,7 +718,7 @@ bool reloadPlan(SourceEntry& source) {
 }
 
 bool evictablePlan(const SourceEntry& source) {
-    return source.plan != nullptr && !source.planKey.empty();
+    return source.plan != nullptr && hasPlanKey(source);
 }
 
 void trimResourcePlans(std::uint64_t budget) {
@@ -747,16 +831,17 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
             if (hasPreparedArtifact && (preparedHandle->source != source || !MatchesPreparedShader(request, *preparedHandle))) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the resource plan source");
             if (FailureMemo() && source->planFailure) std::rethrow_exception(source->planFailure);
             const bool disk = diskPlans();
-            const bool reload = !source->planKey.empty();
+            const bool reload = hasPlanKey(*source);
             std::vector<std::byte> planKey;
+            std::size_t planKeyCode = 0;
             if (disk) {
-                if (reload) planKey = source->planKey;
-                else ShaderDiskCache::BuildPlanKey(request, HostSubgroupSize(request), planKey);
+                if (reload) planKeyOf(*source, planKey);
+                else ShaderDiskCache::BuildPlanKey(request, HostSubgroupSize(request), planKey, &planKeyCode);
                 const auto shaderHash = reload ? source->planShaderHash : request.shader.codeAddress;
                 source->plan = ShaderDiskCache::LoadSharedPlan(planKey, shaderHash);
                 if (source->plan != nullptr && reload) resourcePlans().reloads.fetch_add(1, std::memory_order_relaxed);
                 if (source->plan != nullptr && !reload) {
-                    source->planKey = planKey;
+                    keepPlanKey(*source, planKey, planKeyCode);
                     source->planShaderHash = shaderHash;
                 }
             }
@@ -774,7 +859,7 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
                 }
                 if (disk) {
                     if (!reload) {
-                        source->planKey = planKey;
+                        keepPlanKey(*source, planKey, planKeyCode);
                         source->planShaderHash = request.shader.codeAddress;
                     }
                     ShaderDiskCache::StorePlan(std::move(planKey), source->plan);
@@ -1938,13 +2023,22 @@ bool sameLayout(const BindingLayout& left, const BindingLayout& right) {
     return left.descriptorSet == right.descriptorSet && left.firstBinding == right.firstBinding && left.pushConstantOffsetBytes == right.pushConstantOffsetBytes && left.pushConstantSizeBytes == right.pushConstantSizeBytes;
 }
 
+struct SpirvInterning {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, std::vector<SharedSpirv::Weak>> interned;
+};
+
+SpirvInterning& spirvInterning() {
+    static SpirvInterning interning;
+    return interning;
+}
+
 }
 
 SharedSpirv InternSpirv(std::vector<std::uint32_t> words) {
     SharedSpirv spirv(std::move(words));
     const auto hash = spirv.ContentHash();
-    static std::mutex mutex;
-    static std::unordered_map<std::uint64_t, std::vector<SharedSpirv::Weak>> interned;
+    auto& [mutex, interned] = spirvInterning();
     std::lock_guard lock(mutex);
     const auto bucket = hash.low ^ (hash.high * 0x9e3779b97f4a7c15ull);
     auto& candidates = interned[bucket];
@@ -2169,9 +2263,20 @@ bool VerifyMaskedResultMemo() {
     return verify;
 }
 
+std::size_t memoSetIndex(std::uint64_t index) {
+    return static_cast<std::size_t>((index ^ (index >> 32u)) % ResultMemoSets);
+}
+
 ResultMemoEntry* memoSet(const std::unique_ptr<ResultMemoTable>& table, std::uint64_t index) {
     if (table == nullptr) return nullptr;
-    return table->data() + static_cast<std::size_t>((index ^ (index >> 32u)) % ResultMemoSets) * ResultMemoWays;
+    const auto& set = table->sets[memoSetIndex(index)];
+    return set != nullptr ? set->data() : nullptr;
+}
+
+ResultMemoEntry* insertionMemoSet(ResultMemoTable& table, std::uint64_t index) {
+    auto& set = table.sets[memoSetIndex(index)];
+    if (set == nullptr) set = std::make_unique<ResultMemoSet>();
+    return set->data();
 }
 
 struct ResultMemoCounters {
@@ -2311,8 +2416,11 @@ void trimResultMemo(std::uint64_t budget) {
             std::lock_guard lock(source->mutex);
             for (const auto* table : {source->memo.get(), source->maskedMemo.get()}) {
                 if (table == nullptr) continue;
-                for (const auto& entry : *table) {
-                    if (entry.result != nullptr) stamps.emplace_back(entry.used, entry.bytes);
+                for (const auto& set : table->sets) {
+                    if (set == nullptr) continue;
+                    for (const auto& entry : *set) {
+                        if (entry.result != nullptr) stamps.emplace_back(entry.used, entry.bytes);
+                    }
                 }
             }
         }
@@ -2331,13 +2439,17 @@ void trimResultMemo(std::uint64_t budget) {
             std::lock_guard lock(source->mutex);
             for (auto* table : {source->memo.get(), source->maskedMemo.get()}) {
                 if (table == nullptr) continue;
-                for (auto& entry : *table) {
-                    if (entry.result == nullptr || entry.used > threshold) continue;
-                    counters.heldBytes.fetch_sub(entry.bytes, std::memory_order_relaxed);
-                    counters.heldEntries.fetch_sub(1, std::memory_order_relaxed);
-                    counters.trimmed.fetch_add(1, std::memory_order_relaxed);
-                    entry = {};
-                    ++dropped;
+                for (auto& set : table->sets) {
+                    if (set == nullptr) continue;
+                    for (auto& entry : *set) {
+                        if (entry.result == nullptr || entry.used > threshold) continue;
+                        counters.heldBytes.fetch_sub(entry.bytes, std::memory_order_relaxed);
+                        counters.heldEntries.fetch_sub(1, std::memory_order_relaxed);
+                        counters.trimmed.fetch_add(1, std::memory_order_relaxed);
+                        entry = {};
+                        ++dropped;
+                    }
+                    if (std::ranges::all_of(*set, [](const ResultMemoEntry& entry) { return entry.result == nullptr; })) set.reset();
                 }
             }
         }
@@ -2351,6 +2463,84 @@ void verifyPatchedResult(const RecompileResult& patched, const RecompileResult& 
     resultMemoCounters().mismatches.fetch_add(1, std::memory_order_relaxed);
     static std::atomic<std::uint32_t> printed{0};
     if (const auto index = printed.fetch_add(1, std::memory_order_relaxed); index < 20u) std::fprintf(stderr, "[recompile] masked result memo mismatch %u: variant %016llx differs in its %s\n", index + 1u, static_cast<unsigned long long>(variantId), difference);
+}
+
+void reportSourceMemory() {
+    std::vector<std::shared_ptr<SourceEntry>> sources;
+    {
+        auto& plans = resourcePlans();
+        std::lock_guard lock(plans.registryMutex);
+        sources.reserve(plans.sources.size());
+        for (const auto& weak : plans.sources) {
+            if (auto source = weak.lock()) sources.push_back(std::move(source));
+        }
+    }
+    constexpr double MiB = 1048576.0;
+    PlanFootprint distinct;
+    std::uint64_t counted = 0, withPlan = 0, busy = 0, shared = 0, tapes = 0, tapeBytes = 0;
+    std::uint64_t code = 0, planKeys = 0, memoTables = 0, memoSets = 0, programs = 0, variants = 0, variantHeap = 0, variantMapped = 0;
+    std::unordered_map<const IrResourcePlan*, std::uint32_t> owners;
+    for (const auto& source : sources) {
+        std::unique_lock lock(source->mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            ++busy;
+            continue;
+        }
+        code += static_cast<std::uint64_t>(source->code.capacity()) * sizeof(std::uint32_t);
+        planKeys += source->planKeyHead.capacity() + source->planKeyTail.capacity();
+        programs += source->program != nullptr ? 1u : 0u;
+        for (const auto* table : {source->memo.get(), source->maskedMemo.get()}) {
+            if (table == nullptr) continue;
+            memoTables += sizeof(ResultMemoTable);
+            for (const auto& set : table->sets) {
+                if (set == nullptr) continue;
+                memoTables += sizeof(ResultMemoSet);
+                ++memoSets;
+            }
+        }
+        for (const auto& variant : source->variants) {
+            ++variants;
+            const auto bytes = static_cast<std::uint64_t>(variant->artifact.spirv.size()) * sizeof(std::uint32_t);
+            if (variant->artifact.spirv.Mapped()) variantMapped += bytes;
+            else variantHeap += bytes;
+        }
+        if (source->plan == nullptr) continue;
+        ++withPlan;
+        counted += source->planFootprint.Total();
+        const auto [found, inserted] = owners.try_emplace(source->plan.get(), 0u);
+        if (++found->second == 2u) ++shared;
+        if (!inserted) continue;
+        const auto& footprint = source->planFootprint;
+        distinct.values += footprint.values;
+        distinct.valueCount += footprint.valueCount;
+        distinct.blocks += footprint.blocks;
+        distinct.controlFlow += footprint.controlFlow;
+        distinct.descriptorSources += footprint.descriptorSources;
+        distinct.memoryInfo += footprint.memoryInfo;
+        distinct.srtSlots += footprint.srtSlots;
+        distinct.compact += footprint.compact;
+        distinct.info += footprint.info;
+        distinct.fixed += footprint.fixed;
+        if (const auto bytes = planTapeBytes(*source->plan); bytes != 0u) {
+            ++tapes;
+            tapeBytes += bytes;
+        }
+    }
+    std::uint64_t interned = 0, internedBytes = 0;
+    {
+        auto& [mutex, modules] = spirvInterning();
+        std::lock_guard lock(mutex);
+        for (const auto& [bucket, candidates] : modules) {
+            for (const auto& weak : candidates) {
+                const auto spirv = weak.Lock();
+                if (spirv.empty()) continue;
+                ++interned;
+                internedBytes += static_cast<std::uint64_t>(spirv.size()) * sizeof(std::uint32_t);
+            }
+        }
+    }
+    ProfileLine("[recompile] plan footprint (10 s): %zu sources, %llu with a plan, %zu distinct plans (%llu shared by several sources), %llu sources busy and not counted; per source %.1f MiB, distinct %.1f MiB: values %.1f MiB (%llu values), blocks %.1f, control flow %.1f, descriptor sources %.1f, memory info %.1f, SRT slots %.1f, compact %.1f, shader info %.1f, fixed %.1f; SRT tapes %.1f MiB (%llu compiled)\n", sources.size(), static_cast<unsigned long long>(withPlan), owners.size(), static_cast<unsigned long long>(shared), static_cast<unsigned long long>(busy), static_cast<double>(counted) / MiB, static_cast<double>(distinct.Total()) / MiB, static_cast<double>(distinct.values) / MiB, static_cast<unsigned long long>(distinct.valueCount), static_cast<double>(distinct.blocks) / MiB, static_cast<double>(distinct.controlFlow) / MiB, static_cast<double>(distinct.descriptorSources) / MiB, static_cast<double>(distinct.memoryInfo) / MiB, static_cast<double>(distinct.srtSlots) / MiB, static_cast<double>(distinct.compact) / MiB, static_cast<double>(distinct.info) / MiB, static_cast<double>(distinct.fixed) / MiB, static_cast<double>(tapeBytes) / MiB, static_cast<unsigned long long>(tapes));
+    ProfileLine("[recompile] source memory (10 s): code %.1f MiB, plan keys %.1f MiB, result memo tables %.1f MiB (%llu sets), %llu IR programs kept, %llu variants with %.1f MiB SPIR-V on the heap and %.1f MiB mapped; %llu interned SPIR-V modules alive, %.1f MiB\n", static_cast<double>(code) / MiB, static_cast<double>(planKeys) / MiB, static_cast<double>(memoTables) / MiB, static_cast<unsigned long long>(memoSets), static_cast<unsigned long long>(programs), static_cast<unsigned long long>(variants), static_cast<double>(variantHeap) / MiB, static_cast<double>(variantMapped) / MiB, static_cast<unsigned long long>(interned), static_cast<double>(internedBytes) / MiB);
 }
 
 void reportResultMemo() {
@@ -2377,6 +2567,7 @@ void reportResultMemo() {
     auto& plans = resourcePlans();
     const auto interval = TakeResourcePlanInterval();
     ProfileLine("[recompile] resource plans (10 s): %llu reloaded, %llu evicted; %llu plans held, %.1f MiB of a %.1f MiB budget\n", static_cast<unsigned long long>(interval.reloads), static_cast<unsigned long long>(interval.evictions), static_cast<unsigned long long>(plans.heldPlans.load(std::memory_order_relaxed)), static_cast<double>(plans.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resourcePlanBudgetBytes().load(std::memory_order_relaxed)) / 1048576.0);
+    reportSourceMemory();
 }
 
 // Everything materializeResult reads besides the variant: the snapshot (the descriptor words, the
@@ -2602,7 +2793,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
                 registry.sources.push_back(source.weak_from_this());
             }
         }
-        auto* set = memoSet(table, at);
+        auto* set = insertionMemoSet(*table, at);
         auto* victim = set;
         for (std::size_t way = 0; way < ResultMemoWays; ++way) {
             auto& entry = set[way];

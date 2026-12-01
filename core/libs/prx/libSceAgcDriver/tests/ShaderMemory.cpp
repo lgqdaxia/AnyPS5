@@ -559,6 +559,7 @@ void verifyResultMemoBudgetMasked() {
     SetResultMemoBudget(0u);
     require(!compileResultMemoPixel(3u), "result memo budget masked: a snapshot after the trim hit the memo");
     require(ResultMemoBytes() == first, std::string("result memo budget masked: the trim left a masked entry to patch from (" + std::to_string(ResultMemoBytes()) + " bytes after one compile, " + std::to_string(first) + " for a full one)").c_str());
+    require(compileResultMemoPixel(3u) && ResultMemoBytes() == first, "result memo budget masked: a result inserted after the trim emptied every set was not kept");
 }
 
 void verifyResultMemoBudget() {

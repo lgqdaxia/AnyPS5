@@ -2072,7 +2072,7 @@ void BuildKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, s
     key.insert(key.end(), switches.begin(), switches.end());
 }
 
-void BuildPlanKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, std::vector<std::byte>& key) {
+void BuildPlanKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, std::vector<std::byte>& key, std::size_t* codeOffset) {
     key.clear();
     Writer writer(key);
     writer.Value(FileMagic);
@@ -2084,6 +2084,7 @@ void BuildPlanKey(const RecompileRequest& request, std::uint32_t hostSubgroupSiz
     auto& memoryKey = ThreadOwned(memoryKeySlot);
     RecompileCacheKey::Build(request, memoryKey);
     writer.Values(std::span<const std::uint64_t>(memoryKey));
+    if (codeOffset != nullptr) *codeOffset = key.size() + sizeof(std::uint64_t);
     writer.Values(request.shader.code);
     writer.Value(hostSubgroupSize);
     const auto& switches = switchKey();

@@ -3322,6 +3322,7 @@ void buildCompactPlan(IrResourcePlan& plan) {
     } catch (const std::exception&) {
         return;
     }
+    compact.arguments.shrink_to_fit();
     plan.compact = std::move(compact);
 }
 

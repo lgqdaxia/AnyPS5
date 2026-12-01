@@ -18,6 +18,7 @@
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "ShaderDiskCache.hpp"
+#include "ThreadTimes.hpp"
 #include <list>
 #include <functional>
 #include <map>
@@ -25,6 +26,7 @@
 #include <set>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <shared_mutex>
 #include <tuple>
 #include <unordered_map>
@@ -536,6 +538,59 @@ public:
         unlock();
     }
 };
+
+bool PopulateProfile() {
+    static const bool enabled = std::getenv("APS5_PROFILE_POPULATE") != nullptr;
+    return enabled;
+}
+
+enum PopulateStep : std::size_t { PopulateKey, PopulateSetup, PopulatePlan, PopulateModuleKey, PopulateModule, PopulateWords, PopulateTables, PopulateBindings, PopulateTail, PopulateBindless, PopulateStore, PopulateStepCount };
+constexpr std::array<const char*, PopulateStepCount> PopulateStepNames{"key/lookup", "setup", "binding plan", "module key", "module", "words", "image tables", "bindings", "tail", "bindless", "store"};
+
+enum MissPart : std::size_t { MissBuffers, MissImageAddresses, MissImageFields, MissSamplers, MissRegisteredImages, MissUserData, MissUniformFill, MissTableLayout, MissTableContents, MissDispatchShape, MissPushOffset, MissPixel, MissVertex, MissPartCount };
+constexpr std::array<const char*, MissPartCount> MissPartNames{"buffers", "image addresses", "image fields", "samplers", "registered images", "user data/SRT", "uniform fill", "table layout", "table contents", "dispatch shape", "push offset", "pixel state", "vertex state"};
+using SnapshotParts = std::array<std::uint64_t, MissPartCount>;
+constexpr std::size_t MissHistoryDepth = 8;
+
+struct PopulateProbe {
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+    std::array<std::uint64_t, PopulateStepCount> nanoseconds{};
+    ThreadTimes thread = CurrentThreadTimes();
+    bool planBuilt = false;
+    bool moduleEntryBuilt = false;
+    bool wordsFetchedAgain = false;
+    bool merged = false;
+
+    void Mark(PopulateStep step) {
+        const auto now = std::chrono::steady_clock::now();
+        nanoseconds[step] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count());
+        last = now;
+    }
+};
+
+struct PopulateCounters {
+    std::array<std::atomic<std::uint64_t>, PopulateStepCount> nanoseconds{};
+    std::atomic<std::uint64_t> misses{0}, compute{0}, artifactWords{0}, resultBytes{0};
+    std::atomic<std::uint64_t> userNanoseconds{0}, kernelNanoseconds{0}, minorFaults{0}, majorFaults{0}, faultSamples{0};
+    std::atomic<std::uint64_t> plansBuilt{0}, moduleEntries{0}, wordsFetchedAgain{0}, merges{0};
+    std::atomic<std::uint64_t> modulesBuilt{0}, modulesLoaded{0}, moduleBuildNanoseconds{0}, moduleBuildWords{0};
+    std::atomic<std::uint64_t> wordsRebuilt{0}, rebuildNanoseconds{0}, rebuildWords{0};
+    std::atomic<std::uint64_t> firstOfVariant{0}, sameKey{0}, unpatchable{0};
+    std::array<std::atomic<std::uint64_t>, MissPartCount> differs{}, alone{};
+};
+
+PopulateCounters& populateCounters() {
+    static PopulateCounters counters;
+    return counters;
+}
+
+void countPopulate(std::atomic<std::uint64_t>& counter, std::uint64_t value = 1u) {
+    counter.fetch_add(value, std::memory_order_relaxed);
+}
+
+std::uint64_t nanosecondsSince(std::chrono::steady_clock::time_point started) {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+}
 
 struct ResourceProgram {
     explicit ResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation = nullptr, bool reclaim = true) : program(std::make_unique<IrProgram>(PrepareResourceProgram(request, preparation))) {
@@ -1318,7 +1373,10 @@ std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& a
     if (!enabled) return specializeWords(artifact, classes, constants, target);
     auto key = specializedCacheKey(artifact, classes, constants, target);
     std::vector<std::uint32_t> words;
-    if (ShaderDiskCache::LoadSpecialized(key, words)) return words;
+    if (ShaderDiskCache::LoadSpecialized(key, words)) {
+        if (PopulateProfile()) countPopulate(populateCounters().modulesLoaded);
+        return words;
+    }
     words = specializeWords(artifact, classes, constants, target);
     ShaderDiskCache::StoreSpecialized(std::move(key), words);
     return words;
@@ -1436,6 +1494,8 @@ std::shared_ptr<const SpecializationTrace> tracedDescriptors(const Specializatio
 }
 
 SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, const ShaderInfo& info) {
+    const bool profiled = PopulateProfile();
+    const auto started = profiled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto materialized = cachedSpecializeWords(artifact, classes, constants, target);
     auto module = std::make_shared<SpecializedModule>();
     std::map<std::uint32_t, std::uint32_t> supplied;
@@ -1465,13 +1525,27 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
     module->spirv = spirv.Weaken();
     module->specializationId = constants.empty() ? 0u : nextVariantId();
     keepSpecializedWords(spirv);
+    if (profiled) {
+        auto& counters = populateCounters();
+        countPopulate(counters.modulesBuilt);
+        countPopulate(counters.moduleBuildNanoseconds, nanosecondsSince(started));
+        countPopulate(counters.moduleBuildWords, spirv.size());
+    }
     return {std::move(module), std::move(spirv)};
 }
 
 SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     std::lock_guard lock(module.mutex);
     if (auto spirv = module.spirv.Lock(); !spirv.empty()) return spirv;
+    const bool profiled = PopulateProfile();
+    const auto started = profiled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto spirv = InternSpirv(specializeWords(artifact, classes, constants, target));
+    if (profiled) {
+        auto& counters = populateCounters();
+        countPopulate(counters.wordsRebuilt);
+        countPopulate(counters.rebuildNanoseconds, nanosecondsSince(started));
+        countPopulate(counters.rebuildWords, spirv.size());
+    }
     if (spirv.ContentHash() != module.hash) throw std::runtime_error("ShaderRecompiler: a specialized module built again from its key differs from its first build");
     module.spirv = spirv.Weaken();
     keepSpecializedWords(spirv);
@@ -1554,7 +1628,7 @@ SpecializedSpirv registrationModule(std::uint64_t variantId, std::span<const std
     return {entry->module, std::move(built)};
 }
 
-std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& variant, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exports, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats) {
+std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& variant, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exports, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats, bool* built = nullptr) {
     struct BindingPlanKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, BindingPlanKeyStorage>();
     key.clear();
@@ -1594,6 +1668,7 @@ std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& 
         plan = found != plans.end() ? found->second : plans.emplace(key, std::make_shared<PreparedBindingPlan>()).first->second;
     }
     runOnce(*plan, [&] {
+        if (built != nullptr) *built = true;
         try {
             plan->bindings = DescriptorBindingBuilder{}.Prepare(variant.bindings.layout, variant.info.info, variant.info.stage, snapshot, exports, variant.artifact.registrationModule, fragmentDescriptorSet, shaderImageMinLod, storageReadFormats);
         } catch (...) {
@@ -1784,9 +1859,13 @@ bool declaresSpecialization(std::span<const std::uint32_t> words, bool (*selecte
     return false;
 }
 
-RecompileResult materializeResult(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, bool registrationDefaults = false, MemoPatch* patch = nullptr) {
+RecompileResult materializeResult(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, bool registrationDefaults = false, MemoPatch* patch = nullptr, PopulateProbe* probe = nullptr) {
+    const auto mark = [probe](PopulateStep step) {
+        if (probe != nullptr) probe->Mark(step);
+    };
     ResourceSnapshot merged;
     const auto& snapshot = mergeTargetImage(variant, request, captured, registrationDefaults, merged);
+    if (probe != nullptr) probe->merged = &snapshot != &captured;
     RecompileResult result;
     const auto& artifact = variant.artifact;
     static_cast<CompiledShaderArtifact&>(result) = {
@@ -1830,7 +1909,9 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         const auto index = reg - request.context.userDataBaseRegister;
         result.userDataRegisterReads |= reg >= request.context.userDataBaseRegister && index < 64u ? std::uint64_t{1} << index : ~std::uint64_t{0};
     }
-    const auto plan = preparedBindingPlan(variant, snapshot, request.context.pixel ? std::span<const std::uint8_t>(request.context.pixel->targetExportMapping) : std::span<const std::uint8_t>{}, request.target.registrationModules, request.target.shaderImageMinLod, request.target.storageReadFormats);
+    mark(PopulateSetup);
+    const auto plan = preparedBindingPlan(variant, snapshot, request.context.pixel ? std::span<const std::uint8_t>(request.context.pixel->targetExportMapping) : std::span<const std::uint8_t>{}, request.target.registrationModules, request.target.shaderImageMinLod, request.target.storageReadFormats, probe != nullptr ? &probe->planBuilt : nullptr);
+    mark(PopulatePlan);
     const DescriptorBindingPlan* bindingPlan = &plan->bindings;
     std::shared_ptr<PreparedModuleEntry> entry;
     struct LocalModuleKeyStorage {};
@@ -1886,6 +1967,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
             if (artifact.registrationModule) runtimeSelectors.at(input.location / RuntimeAbi::VertexSelectorsPerDword) |= (selectors & 0xfffu) << (input.location % RuntimeAbi::VertexSelectorsPerDword * 16u);
         }
     }
+    mark(PopulateModuleKey);
     if (!plan->bindings.specialization.empty() || variant.bindings.layout.UsesPushData() || !artifact.vertexInputPatches.empty() || request.context.pixel || depthRemap || request.shader.stage == ShaderStage::Mesh || artifact.bindlessHeap) {
         {
             std::shared_lock lock(plan->mutex);
@@ -1936,6 +2018,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
             built = std::move(specialized.spirv);
         };
         runOnce(*entry, [&] {
+            if (probe != nullptr) probe->moduleEntryBuilt = true;
             try {
                 prepare();
             } catch (...) {
@@ -1943,9 +2026,13 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
             }
         });
         if (entry->failure) std::rethrow_exception(entry->failure);
+        mark(PopulateModule);
         const auto& module = entry->module;
         if (built.empty()) built = lockedWords(*module);
-        if (built.empty()) built = specialize().spirv;
+        if (built.empty()) {
+            if (probe != nullptr) probe->wordsFetchedAgain = true;
+            built = specialize().spirv;
+        }
         result.specializationId = module->specializationId;
         result.spirv = std::move(built);
         result.specialization = module->specialization;
@@ -1954,11 +2041,14 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     } else {
         result.spirv = artifact.spirv;
     }
+    mark(PopulateWords);
     const auto resolved = ResourceMaterializer::ResolveImageTablesShared(variant.info.info, snapshot, artifact.variantId);
     const auto& tables = *resolved;
+    mark(PopulateTables);
     BindingAllocationResult bindings;
     DescriptorBindingBuilder{}.Populate(bindings, variant.bindings, *bindingPlan, variant.info.userDataBase, snapshot, partialThreads(request), &tables);
     if (patch != nullptr) recordMemoPatch(*patch, *bindingPlan, variant);
+    mark(PopulateBindings);
     result.workgroupMemoryDwords = WorkgroupMemoryStrideDwords(variant.info.info);
     result.bindings = std::move(bindings.bindings);
     static const bool reporting = [] {
@@ -2015,7 +2105,9 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         result.imageTableFaults = tables.faults;
     }
     dumpFinalSpirv(request, result);
+    mark(PopulateTail);
     if (artifact.bindlessHeap) result.bindlessTables = ResourceMaterializer::BindlessTables(variant.info.info, variant.info.stage, snapshot);
+    mark(PopulateBindless);
     return result;
 }
 
@@ -2542,9 +2634,10 @@ void reportSourceMemory() {
     ProfileLine("[recompile] plan footprint (10 s): %zu sources, %llu with a plan, %zu distinct plans (%llu shared by several sources), %llu sources busy and not counted; per source %.1f MiB, distinct %.1f MiB: values %.1f MiB (%llu values), blocks %.1f, control flow %.1f, descriptor sources %.1f, memory info %.1f, SRT slots %.1f, compact %.1f, shader info %.1f, fixed %.1f; SRT tapes %.1f MiB (%llu compiled)\n", sources.size(), static_cast<unsigned long long>(withPlan), owners.size(), static_cast<unsigned long long>(shared), static_cast<unsigned long long>(busy), static_cast<double>(counted) / MiB, static_cast<double>(distinct.Total()) / MiB, static_cast<double>(distinct.values) / MiB, static_cast<unsigned long long>(distinct.valueCount), static_cast<double>(distinct.blocks) / MiB, static_cast<double>(distinct.controlFlow) / MiB, static_cast<double>(distinct.descriptorSources) / MiB, static_cast<double>(distinct.memoryInfo) / MiB, static_cast<double>(distinct.srtSlots) / MiB, static_cast<double>(distinct.compact) / MiB, static_cast<double>(distinct.info) / MiB, static_cast<double>(distinct.fixed) / MiB, static_cast<double>(tapeBytes) / MiB, static_cast<unsigned long long>(tapes));
     ProfileLine("[recompile] source memory (10 s): code %.1f MiB, plan keys %.1f MiB, result memo tables %.1f MiB (%llu sets), %llu IR programs kept, %llu variants with %.1f MiB SPIR-V on the heap and %.1f MiB mapped; %llu interned SPIR-V modules alive, %.1f MiB\n", static_cast<double>(code) / MiB, static_cast<double>(planKeys) / MiB, static_cast<double>(memoTables) / MiB, static_cast<unsigned long long>(memoSets), static_cast<unsigned long long>(programs), static_cast<unsigned long long>(variants), static_cast<double>(variantHeap) / MiB, static_cast<double>(variantMapped) / MiB, static_cast<unsigned long long>(interned), static_cast<double>(internedBytes) / MiB);
 }
+void reportPopulate();
 
 void reportResultMemo() {
-    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr || PopulateProfile();
     if (!profile) return;
     auto& counters = resultMemoCounters();
     const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -2568,27 +2661,46 @@ void reportResultMemo() {
     const auto interval = TakeResourcePlanInterval();
     ProfileLine("[recompile] resource plans (10 s): %llu reloaded, %llu evicted; %llu plans held, %.1f MiB of a %.1f MiB budget\n", static_cast<unsigned long long>(interval.reloads), static_cast<unsigned long long>(interval.evictions), static_cast<unsigned long long>(plans.heldPlans.load(std::memory_order_relaxed)), static_cast<double>(plans.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resourcePlanBudgetBytes().load(std::memory_order_relaxed)) / 1048576.0);
     reportSourceMemory();
+    if (PopulateProfile()) reportPopulate();
 }
 
 // Everything materializeResult reads besides the variant: the snapshot (the descriptor words, the
 // flattened SRT, the user data, the uniform fill) and, for the vertex family, the V# table the
 // attributes are resolved from.
-std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapshot& snapshot, bool masked) {
+template <bool Parts>
+std::uint64_t snapshotHashOf(const RecompileRequest& request, const ResourceSnapshot& snapshot, bool masked, [[maybe_unused]] SnapshotParts* parts) {
     std::uint64_t hash = 0xcbf29ce484222325ull;
+    [[maybe_unused]] MissPart part = MissBuffers;
+    const auto fold = [](std::uint64_t& into, std::uint64_t value) {
+        into ^= value;
+        into *= 0x100000001b3ull;
+    };
     const auto mix = [&](std::uint64_t value) {
-        hash ^= value;
-        hash *= 0x100000001b3ull;
+        fold(hash, value);
+        if constexpr (Parts) fold((*parts)[part], value);
     };
     const auto mixWords = [&](std::span<const std::uint32_t> words) {
         mix(words.size());
         for (const auto word : words) mix(word);
     };
-    const auto mixDescriptors = [&](const std::vector<DescriptorValue>& values) {
+    const auto mixDescriptors = [&](const std::vector<DescriptorValue>& values, [[maybe_unused]] MissPart addresses) {
         mix(values.size());
         for (const auto& value : values) {
             mix(value.dwordCount);
             mix(value.availableDwordMask);
-            for (std::uint32_t i = 0; i < value.dwordCount && i < value.dwords.size(); ++i) mix(value.dwords[i]);
+            for (std::uint32_t i = 0; i < value.dwordCount && i < value.dwords.size(); ++i) {
+                const auto word = value.dwords[i];
+                fold(hash, word);
+                if constexpr (Parts) {
+                    if (i == 0u) fold((*parts)[addresses], word);
+                    else if (i == 1u) {
+                        fold((*parts)[addresses], word & 0xffu);
+                        fold((*parts)[part], word & ~0xffu);
+                    } else {
+                        fold((*parts)[part], word);
+                    }
+                }
+            }
         }
     };
     if (masked) {
@@ -2604,10 +2716,13 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
             for (std::uint32_t i = 4; i < value.dwordCount && i < value.dwords.size(); ++i) mix(value.dwords[i]);
         }
     } else {
-        mixDescriptors(snapshot.buffers);
+        mixDescriptors(snapshot.buffers, MissBuffers);
     }
-    mixDescriptors(snapshot.images);
-    mixDescriptors(snapshot.samplers);
+    part = MissImageFields;
+    mixDescriptors(snapshot.images, MissImageAddresses);
+    part = MissSamplers;
+    mixDescriptors(snapshot.samplers, MissSamplers);
+    part = MissRegisteredImages;
     mix(snapshot.registeredImages.size());
     for (const auto& view : snapshot.registeredImages) {
         mix(view.resource);
@@ -2625,6 +2740,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         for (const auto word : view.provenance.dwords) mix(word);
         for (const auto word : view.effective.dwords) mix(word);
     }
+    part = MissUserData;
     if (masked) {
         mix(snapshot.flattenedSrt.size());
         mix(snapshot.userData.size());
@@ -2632,14 +2748,17 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         mixWords(snapshot.flattenedSrt);
         mixWords(snapshot.userData);
     }
+    part = MissUniformFill;
     mix(static_cast<std::uint64_t>(snapshot.uniformFill.kind));
     mix(snapshot.uniformFill.resource);
     for (const auto stride : snapshot.uniformFill.groupStride) mix(stride);
     mix(snapshot.uniformFill.words);
     mix(snapshot.uniformFill.value);
     const auto& tables = snapshot.tables;
+    part = MissTableLayout;
     mix(tables.shader);
     const auto mixTable = [&](const ImageTableColumnSnapshot& table) {
+        part = MissTableLayout;
         mix(table.base);
         mix(table.size);
         mix(table.records);
@@ -2648,10 +2767,12 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         mix(table.outside ? 1u : 0u);
         mix(table.nested ? 1u : 0u);
         mix(table.pointerKeyed ? 1u : 0u);
+        part = MissTableContents;
         mix(table.pointers.Hash());
         mix(table.codes.Hash());
         mix(table.words.Hash());
         mix(table.readRanges.Hash());
+        part = MissTableLayout;
     };
     mix(tables.tables.size());
     for (const auto& table : tables.tables) mixTable(table);
@@ -2662,8 +2783,11 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         mix(base);
         mix(size);
     }
+    part = MissDispatchShape;
     for (const auto threads : partialThreads(request)) mix(threads);
+    part = MissPushOffset;
     mix(request.layout.pushConstantOffsetBytes);
+    part = MissPixel;
     if (request.context.pixel) {
         for (const auto mapping : request.context.pixel->targetExportMapping) mix(mapping);
         for (const auto packing : request.context.pixel->targetExportPacking) mix(static_cast<std::uint64_t>(packing));
@@ -2694,6 +2818,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
             for (const auto word : merge.blend.constants) mix(word);
         }
     }
+    part = MissVertex;
     if (request.context.vertex) {
         const auto& vertex = *request.context.vertex;
         const auto count = std::min<std::uint32_t>(vertex.resourcesNum, ShaderVertexStageInfo::MaxResources);
@@ -2708,11 +2833,138 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
     return hash;
 }
 
+std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapshot& snapshot, bool masked) {
+    return snapshotHashOf<false>(request, snapshot, masked, nullptr);
+}
+
+SnapshotParts snapshotParts(const RecompileRequest& request, const ResourceSnapshot& snapshot, bool masked) {
+    SnapshotParts parts;
+    parts.fill(0xcbf29ce484222325ull);
+    static_cast<void>(snapshotHashOf<true>(request, snapshot, masked, &parts));
+    return parts;
+}
+
+struct VariantSnapshots {
+    std::array<SnapshotParts, MissHistoryDepth> parts{};
+    std::size_t count = 0;
+    std::size_t next = 0;
+};
+
+void classifyMiss(std::uint64_t variantId, const SnapshotParts& parts) {
+    static std::mutex mutex;
+    static std::unordered_map<std::uint64_t, VariantSnapshots> variants;
+    auto& counters = populateCounters();
+    std::lock_guard lock(mutex);
+    auto& history = variants[variantId];
+    if (history.count == 0u) {
+        countPopulate(counters.firstOfVariant);
+    } else {
+        std::array<bool, MissPartCount> nearest{};
+        auto fewest = MissPartCount + 1u;
+        for (std::size_t slot = 0; slot < history.count; ++slot) {
+            std::array<bool, MissPartCount> differs{};
+            std::size_t count = 0;
+            for (std::size_t part = 0; part < MissPartCount; ++part) {
+                differs[part] = history.parts[slot][part] != parts[part];
+                count += differs[part] ? 1u : 0u;
+            }
+            if (count < fewest) {
+                fewest = count;
+                nearest = differs;
+            }
+        }
+        if (fewest == 0u) countPopulate(counters.sameKey);
+        for (std::size_t part = 0; part < MissPartCount; ++part) {
+            if (!nearest[part]) continue;
+            countPopulate(counters.differs[part]);
+            if (fewest == 1u) countPopulate(counters.alone[part]);
+        }
+    }
+    history.parts[history.next] = parts;
+    history.next = (history.next + 1u) % MissHistoryDepth;
+    history.count = std::min(history.count + 1u, MissHistoryDepth);
+}
+
+void recordPopulate(const PopulateProbe& probe, const RecompileRequest& request, const CompiledVariant& variant, std::uint64_t bytes, const MemoPatch* patch) {
+    auto& counters = populateCounters();
+    for (std::size_t step = 0; step < PopulateStepCount; ++step) countPopulate(counters.nanoseconds[step], probe.nanoseconds[step]);
+    countPopulate(counters.misses);
+    if (request.shader.stage == ShaderStage::Compute) countPopulate(counters.compute);
+    countPopulate(counters.artifactWords, variant.artifact.spirv.size());
+    countPopulate(counters.resultBytes, bytes);
+    const auto now = CurrentThreadTimes();
+    countPopulate(counters.userNanoseconds, now.userNanoseconds - std::min(now.userNanoseconds, probe.thread.userNanoseconds));
+    countPopulate(counters.kernelNanoseconds, now.kernelNanoseconds - std::min(now.kernelNanoseconds, probe.thread.kernelNanoseconds));
+    if (now.faults && probe.thread.faults) {
+        countPopulate(counters.faultSamples);
+        countPopulate(counters.minorFaults, now.minorFaults - std::min(now.minorFaults, probe.thread.minorFaults));
+        countPopulate(counters.majorFaults, now.majorFaults - std::min(now.majorFaults, probe.thread.majorFaults));
+    }
+    if (probe.planBuilt) countPopulate(counters.plansBuilt);
+    if (probe.moduleEntryBuilt) countPopulate(counters.moduleEntries);
+    if (probe.wordsFetchedAgain) countPopulate(counters.wordsFetchedAgain);
+    if (probe.merged) countPopulate(counters.merges);
+    if (patch != nullptr && !patch->valid) countPopulate(counters.unpatchable);
+}
+
+void reportPopulate() {
+    auto& counters = populateCounters();
+    const auto take = [](std::atomic<std::uint64_t>& counter) { return counter.exchange(0, std::memory_order_relaxed); };
+    const auto misses = take(counters.misses);
+    std::array<std::uint64_t, PopulateStepCount> steps{};
+    std::uint64_t wall = 0;
+    for (std::size_t step = 0; step < PopulateStepCount; ++step) {
+        steps[step] = take(counters.nanoseconds[step]);
+        wall += steps[step];
+    }
+    const auto compute = take(counters.compute);
+    const auto artifactWords = take(counters.artifactWords);
+    const auto resultBytes = take(counters.resultBytes);
+    const auto user = take(counters.userNanoseconds);
+    const auto kernel = take(counters.kernelNanoseconds);
+    const auto faultSamples = take(counters.faultSamples);
+    const auto minorFaults = take(counters.minorFaults);
+    const auto majorFaults = take(counters.majorFaults);
+    const auto perMiss = [&](std::uint64_t value) { return misses != 0u ? static_cast<double>(value) / static_cast<double>(misses) : 0.0; };
+    const auto share = [&](std::uint64_t value) { return wall != 0u ? 100.0 * static_cast<double>(value) / static_cast<double>(wall) : 0.0; };
+    std::string text;
+    char field[160];
+    for (std::size_t step = 0; step < PopulateStepCount; ++step) {
+        std::snprintf(field, sizeof(field), "%s%s %.1f", step == 0u ? "" : ", ", PopulateStepNames[step], perMiss(steps[step]) / 1000.0);
+        text += field;
+    }
+    std::string faults;
+    if (faultSamples != 0u) {
+        std::snprintf(field, sizeof(field), ", %.1f minor and %.2f major page faults per miss", static_cast<double>(minorFaults) / static_cast<double>(faultSamples), static_cast<double>(majorFaults) / static_cast<double>(faultSamples));
+        faults = field;
+    }
+    ProfileLine("[recompile] populate (10 s): %llu misses (%llu compute, %llu graphics), %.0f artifact SPIR-V words and %.1f KiB of result per miss; us per miss: %s; total %.1f; thread CPU %.0f%% of it (user %.0f%%, kernel %.0f%%), %.0f%% waiting%s\n", static_cast<unsigned long long>(misses), static_cast<unsigned long long>(compute), static_cast<unsigned long long>(misses - std::min(misses, compute)), perMiss(artifactWords), perMiss(resultBytes) / 1024.0, text.c_str(), perMiss(wall) / 1000.0, share(user + kernel), share(user), share(kernel), wall > user + kernel ? share(wall - user - kernel) : 0.0, faults.c_str());
+    const auto modulesBuilt = take(counters.modulesBuilt);
+    const auto modulesLoaded = take(counters.modulesLoaded);
+    const auto buildNanoseconds = take(counters.moduleBuildNanoseconds);
+    const auto buildWords = take(counters.moduleBuildWords);
+    const auto rebuilt = take(counters.wordsRebuilt);
+    const auto rebuildNanoseconds = take(counters.rebuildNanoseconds);
+    const auto rebuildWords = take(counters.rebuildWords);
+    ProfileLine("[recompile] populate work (10 s): %llu binding plans built, %llu module entries prepared, %llu misses fetched released module words again, %llu target merges; specialized modules: %llu built (%llu read from the disk cache) in %.1f ms, %.1f MiB of SPIR-V; %llu rebuilt after release in %.1f ms, %.1f MiB of SPIR-V\n", static_cast<unsigned long long>(take(counters.plansBuilt)), static_cast<unsigned long long>(take(counters.moduleEntries)), static_cast<unsigned long long>(take(counters.wordsFetchedAgain)), static_cast<unsigned long long>(take(counters.merges)), static_cast<unsigned long long>(modulesBuilt), static_cast<unsigned long long>(modulesLoaded), static_cast<double>(buildNanoseconds) / 1e6, static_cast<double>(buildWords) * sizeof(std::uint32_t) / 1048576.0, static_cast<unsigned long long>(rebuilt), static_cast<double>(rebuildNanoseconds) / 1e6, static_cast<double>(rebuildWords) * sizeof(std::uint32_t) / 1048576.0);
+    std::string parts;
+    for (std::size_t part = 0; part < MissPartCount; ++part) {
+        const auto differs = take(counters.differs[part]);
+        const auto alone = take(counters.alone[part]);
+        if (differs == 0u) continue;
+        std::snprintf(field, sizeof(field), "%s%s %llu (alone %llu)", parts.empty() ? "" : ", ", MissPartNames[part], static_cast<unsigned long long>(differs), static_cast<unsigned long long>(alone));
+        parts += field;
+    }
+    ProfileLine("[recompile] populate misses (10 s): %llu first of their variant, %llu same masked key as an earlier miss, %llu results without a patch recipe; the nearest of the variant's last %zu missed snapshots differs in: %s\n", static_cast<unsigned long long>(take(counters.firstOfVariant)), static_cast<unsigned long long>(take(counters.sameKey)), static_cast<unsigned long long>(take(counters.unpatchable)), MissHistoryDepth, parts.empty() ? "nothing" : parts.c_str());
+}
+
 // The memo'd result of `source`'s variant for the snapshot (design13 R5): a hit returns the shared
 // object, a miss materializes outside the source mutex and inserts (a concurrent miss's object is
 // as good). `memoHit` reports the hit.
 std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& source, const std::shared_ptr<const CompiledVariant>& variant, const RecompileRequest& request, const ResourceSnapshot& snapshot, bool cacheHit, bool* memoHit, bool memoOnly = false, bool* contended = nullptr) {
-    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr || PopulateProfile();
+    std::optional<PopulateProbe> probe;
+    if (PopulateProfile()) probe.emplace();
     const auto variantId = variant->artifact.variantId;
     const auto hash = snapshotHash(request, snapshot, false);
     const auto index = (variantId * 0x9e3779b97f4a7c15ull) ^ hash;
@@ -2762,6 +3014,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     }
     if (memoOnly && donor == nullptr) return nullptr;
     const auto started = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (probe) probe->Mark(PopulateKey);
     std::shared_ptr<RecompileResult> result;
     std::shared_ptr<MemoPatch> patch;
     if (donor != nullptr) {
@@ -2773,7 +3026,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         counters.patched.fetch_add(1, std::memory_order_relaxed);
     } else {
         if (masking) patch = std::make_shared<MemoPatch>();
-        result = std::make_shared<RecompileResult>(materializeResult(*variant, request, snapshot, false, patch.get()));
+        result = std::make_shared<RecompileResult>(materializeResult(*variant, request, snapshot, false, patch.get(), probe ? &*probe : nullptr));
         if (profile) counters.populateNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
         counters.misses.fetch_add(1, std::memory_order_relaxed);
     }
@@ -2820,6 +3073,11 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         if (patch != nullptr && patch->valid) static_cast<void>(insert(source.maskedMemo, maskedIndex, maskedHash, patch, false));
     }
     if (const auto budget = resultMemoBudget(); budget != 0 && counters.heldBytes.load(std::memory_order_relaxed) > budget) trimResultMemo(budget);
+    if (probe) {
+        probe->Mark(PopulateStore);
+        recordPopulate(*probe, request, *variant, bytes, patch.get());
+        classifyMiss(variantId, snapshotParts(request, snapshot, masking));
+    }
     reportResultMemo();
     return shared;
 }

@@ -37,6 +37,8 @@
 #include "ImageTableAbi.hpp"
 #include "ShaderDiskCache.hpp"
 #include <limits>
+#include <filesystem>
+#include <random>
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <set>
@@ -448,6 +450,60 @@ void verifySpecializedModuleRelease() {
     require(std::ranges::equal(again.spirv.Words(), words), "specialized module release: a module built again from its key has other words");
     const auto shared = Recompile(pixel);
     require(shared.spirv.data() == again.spirv.data(), "specialized module release: a second result of a live module copied its words");
+}
+
+void verifySpecializedModuleReload() {
+    using namespace ShaderRecompiler;
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-specialized-reload-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            ShaderDiskCache::Shutdown();
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root};
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
+#endif
+    require(ShaderDiskCache::Enabled(), "specialized module reload: the shader disk cache did not open its directory");
+    const bool reload = std::getenv("APS5_RELOAD_SPECIALIZED") != nullptr;
+    const std::array<std::uint32_t, 1> color{0x3f800000u};
+    const std::vector<std::uint32_t> code{0xbf800003u, 0x7e000200u, 0xf800180fu, 0u, 0xbf810000u};
+    auto pixel = FrontendRequest(code, color);
+    pixel.shader.stage = ShaderStage::Fragment;
+    pixel.context.compute.reset();
+    pixel.context.pixel = ShaderPixelStageInfo{};
+    pixel.context.pixel->wave32 = true;
+    pixel.context.pixel->targetOutputMode[0] = 9u;
+    pixel.context.waveSize = 32u;
+    pixel.useCache = true;
+    SharedSpirv::Weak released;
+    std::uint64_t specializationId = 0;
+    std::vector<std::uint32_t> words;
+    {
+        const auto first = Recompile(pixel);
+        require(first.specializationId != 0u, "specialized module reload: the pixel fixture was not specialized");
+        released = first.spirv.Weaken();
+        specializationId = first.specializationId;
+        words = first.spirv.Copy();
+    }
+    require(released.Expired(), "specialized module reload: the module caches kept the words of a module no result uses");
+    ShaderDiskCache::Flush();
+    const auto before = ShaderDiskCache::Totals();
+    require(before.specializedWrites != 0u, "specialized module reload: the specialized words were not written to the disk cache");
+    const auto again = Recompile(pixel);
+    const auto after = ShaderDiskCache::Totals();
+    require(again.specializationId == specializationId, "specialized module reload: a module built again from its key got another specialization ID");
+    require(std::ranges::equal(again.spirv.Words(), words), "specialized module reload: a module built again from its key has other words");
+    require((after.specializedHits > before.specializedHits) == reload, "specialized module reload: released words were read from the disk cache without APS5_RELOAD_SPECIALIZED, or specialized again with it");
+    const auto shared = Recompile(pixel);
+    require(shared.spirv.data() == again.spirv.data(), "specialized module reload: a second result of a live module copied its words");
 }
 
 void verifyLayerSpecializationRelease() {
@@ -13927,6 +13983,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-module-release") {
             verifySpecializedModuleRelease();
             std::cout << "A specialized module is released with its last result, or kept and served again, as APS5_KEEP_SPECIALIZED_MIB says\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--specialized-module-reload") {
+            verifySpecializedModuleReload();
+            std::cout << "A released specialized module is read back from the shader disk cache with APS5_RELOAD_SPECIALIZED and specialized again without it, with the same words either way\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-bda-abi") {

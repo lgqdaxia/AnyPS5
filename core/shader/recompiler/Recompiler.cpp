@@ -574,7 +574,7 @@ struct PopulateCounters {
     std::atomic<std::uint64_t> userNanoseconds{0}, kernelNanoseconds{0}, minorFaults{0}, majorFaults{0}, faultSamples{0};
     std::atomic<std::uint64_t> plansBuilt{0}, moduleEntries{0}, wordsFetchedAgain{0}, merges{0};
     std::atomic<std::uint64_t> modulesBuilt{0}, modulesLoaded{0}, moduleBuildNanoseconds{0}, moduleBuildWords{0};
-    std::atomic<std::uint64_t> wordsRebuilt{0}, rebuildNanoseconds{0}, rebuildWords{0};
+    std::atomic<std::uint64_t> wordsRebuilt{0}, rebuildNanoseconds{0}, rebuildWords{0}, wordsReloaded{0}, reloadMismatches{0};
     std::atomic<std::uint64_t> firstOfVariant{0}, sameKey{0}, unpatchable{0};
     std::array<std::atomic<std::uint64_t>, MissPartCount> differs{}, alone{};
 };
@@ -1368,9 +1368,18 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     return key;
 }
 
-std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+bool specializedCache() {
     static const bool enabled = std::getenv("APS5_NO_SPECIALIZED_CACHE") == nullptr && ShaderDiskCache::Enabled();
-    if (!enabled) return specializeWords(artifact, classes, constants, target);
+    return enabled;
+}
+
+bool reloadSpecialized() {
+    static const bool reload = std::getenv("APS5_RELOAD_SPECIALIZED") != nullptr;
+    return reload;
+}
+
+std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+    if (!specializedCache()) return specializeWords(artifact, classes, constants, target);
     auto key = specializedCacheKey(artifact, classes, constants, target);
     std::vector<std::uint32_t> words;
     if (ShaderDiskCache::LoadSpecialized(key, words)) {
@@ -1539,12 +1548,25 @@ SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShad
     if (auto spirv = module.spirv.Lock(); !spirv.empty()) return spirv;
     const bool profiled = PopulateProfile();
     const auto started = profiled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    auto spirv = InternSpirv(specializeWords(artifact, classes, constants, target));
+    SharedSpirv spirv;
+    bool reloaded = false;
+    bool mismatched = false;
+    if (reloadSpecialized() && specializedCache()) {
+        std::vector<std::uint32_t> words;
+        if (ShaderDiskCache::LoadSpecialized(specializedCacheKey(artifact, classes, constants, target), words)) {
+            spirv = InternSpirv(std::move(words));
+            reloaded = spirv.ContentHash() == module.hash;
+            mismatched = !reloaded;
+        }
+    }
+    if (!reloaded) spirv = InternSpirv(specializeWords(artifact, classes, constants, target));
     if (profiled) {
         auto& counters = populateCounters();
         countPopulate(counters.wordsRebuilt);
         countPopulate(counters.rebuildNanoseconds, nanosecondsSince(started));
         countPopulate(counters.rebuildWords, spirv.size());
+        if (reloaded) countPopulate(counters.wordsReloaded);
+        if (mismatched) countPopulate(counters.reloadMismatches);
     }
     if (spirv.ContentHash() != module.hash) throw std::runtime_error("ShaderRecompiler: a specialized module built again from its key differs from its first build");
     module.spirv = spirv.Weaken();
@@ -2946,7 +2968,9 @@ void reportPopulate() {
     const auto rebuilt = take(counters.wordsRebuilt);
     const auto rebuildNanoseconds = take(counters.rebuildNanoseconds);
     const auto rebuildWords = take(counters.rebuildWords);
-    ProfileLine("[recompile] populate work (10 s): %llu binding plans built, %llu module entries prepared, %llu misses fetched released module words again, %llu target merges; specialized modules: %llu built (%llu read from the disk cache) in %.1f ms, %.1f MiB of SPIR-V; %llu rebuilt after release in %.1f ms, %.1f MiB of SPIR-V\n", static_cast<unsigned long long>(take(counters.plansBuilt)), static_cast<unsigned long long>(take(counters.moduleEntries)), static_cast<unsigned long long>(take(counters.wordsFetchedAgain)), static_cast<unsigned long long>(take(counters.merges)), static_cast<unsigned long long>(modulesBuilt), static_cast<unsigned long long>(modulesLoaded), static_cast<double>(buildNanoseconds) / 1e6, static_cast<double>(buildWords) * sizeof(std::uint32_t) / 1048576.0, static_cast<unsigned long long>(rebuilt), static_cast<double>(rebuildNanoseconds) / 1e6, static_cast<double>(rebuildWords) * sizeof(std::uint32_t) / 1048576.0);
+    const auto reloaded = take(counters.wordsReloaded);
+    const auto reloadMismatches = take(counters.reloadMismatches);
+    ProfileLine("[recompile] populate work (10 s): %llu binding plans built, %llu module entries prepared, %llu misses fetched released module words again, %llu target merges; specialized modules: %llu built (%llu read from the disk cache) in %.1f ms, %.1f MiB of SPIR-V; %llu rebuilt after release in %.1f ms, %.1f MiB of SPIR-V (%llu read back from the disk cache, %llu disk copies differed)\n", static_cast<unsigned long long>(take(counters.plansBuilt)), static_cast<unsigned long long>(take(counters.moduleEntries)), static_cast<unsigned long long>(take(counters.wordsFetchedAgain)), static_cast<unsigned long long>(take(counters.merges)), static_cast<unsigned long long>(modulesBuilt), static_cast<unsigned long long>(modulesLoaded), static_cast<double>(buildNanoseconds) / 1e6, static_cast<double>(buildWords) * sizeof(std::uint32_t) / 1048576.0, static_cast<unsigned long long>(rebuilt), static_cast<double>(rebuildNanoseconds) / 1e6, static_cast<double>(rebuildWords) * sizeof(std::uint32_t) / 1048576.0, static_cast<unsigned long long>(reloaded), static_cast<unsigned long long>(reloadMismatches));
     std::string parts;
     for (std::size_t part = 0; part < MissPartCount; ++part) {
         const auto differs = take(counters.differs[part]);

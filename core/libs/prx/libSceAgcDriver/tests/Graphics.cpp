@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/KeptPixelCounter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
@@ -42,6 +43,9 @@
 #include <limits>
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <spirv/unified1/spirv.hpp>
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+#include <spirv-tools/libspirv.hpp>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -5808,6 +5812,473 @@ void quadPixelMaskTests() {
     patched.spirv = declared;
     Require(AgcDriver::Graphics::DeclaresEarlyFragmentTests(patched), "the patched module does not declare early fragment tests");
     expectFailure([&] { static_cast<void>(AgcDriver::Graphics::WithEarlyFragmentTests(std::span(module).first(5))); }, "fragment SPIR-V has no entry point");
+}
+
+[[maybe_unused]] std::size_t keptModulesValidated = 0;
+
+struct KeptModuleShape {
+    std::uint32_t version = 0x00010300u;
+    bool demote = false;
+    bool earlyTests = false;
+    bool maskInput = false;
+    bool maskOutput = false;
+    bool phi = false;
+    bool interlock = false;
+    bool fragCoord = false;
+    bool helper = false;
+    bool sampleId = false;
+};
+
+std::vector<std::uint32_t> keptModule(const KeptModuleShape& shape) {
+    std::vector<std::uint32_t> words{spv::MagicNumber, shape.version, 0u, 48u, 0u};
+    const auto op = [&](spv::Op code, std::vector<std::uint32_t> operands) {
+        words.push_back(((static_cast<std::uint32_t>(operands.size()) + 1u) << 16u) | static_cast<std::uint32_t>(code));
+        words.insert(words.end(), operands.begin(), operands.end());
+    };
+    const auto text = [&](spv::Op code, std::vector<std::uint32_t> before, std::string_view value, const std::vector<std::uint32_t>& after) {
+        std::vector<std::uint32_t> packed(value.size() / 4u + 1u, 0u);
+        std::memcpy(packed.data(), value.data(), value.size());
+        before.insert(before.end(), packed.begin(), packed.end());
+        before.insert(before.end(), after.begin(), after.end());
+        op(code, before);
+    };
+    op(spv::OpCapability, {spv::CapabilityShader});
+    if (shape.demote) op(spv::OpCapability, {spv::CapabilityDemoteToHelperInvocation});
+    if (shape.interlock) op(spv::OpCapability, {spv::CapabilityFragmentShaderPixelInterlockEXT});
+    if (shape.sampleId) op(spv::OpCapability, {spv::CapabilitySampleRateShading});
+    if (shape.demote && shape.version < 0x00010600u) text(spv::OpExtension, {}, "SPV_EXT_demote_to_helper_invocation", {});
+    if (shape.interlock) text(spv::OpExtension, {}, "SPV_EXT_fragment_shader_interlock", {});
+    op(spv::OpMemoryModel, {spv::AddressingModelLogical, spv::MemoryModelGLSL450});
+    std::vector<std::uint32_t> interface;
+    if (shape.maskInput) interface.push_back(10u);
+    if (shape.maskOutput) interface.push_back(12u);
+    if (shape.fragCoord) interface.push_back(16u);
+    if (shape.helper) interface.push_back(18u);
+    if (shape.sampleId) interface.push_back(20u);
+    text(spv::OpEntryPoint, {spv::ExecutionModelFragment, 1u}, "main", interface);
+    op(spv::OpExecutionMode, {1u, spv::ExecutionModeOriginUpperLeft});
+    if (shape.earlyTests) op(spv::OpExecutionMode, {1u, spv::ExecutionModeEarlyFragmentTests});
+    if (shape.interlock) op(spv::OpExecutionMode, {1u, spv::ExecutionModePixelInterlockOrderedEXT});
+    if (shape.maskInput) {
+        op(spv::OpDecorate, {10u, spv::DecorationBuiltIn, spv::BuiltInSampleMask});
+        op(spv::OpDecorate, {10u, spv::DecorationFlat});
+    }
+    if (shape.maskOutput) op(spv::OpDecorate, {12u, spv::DecorationBuiltIn, spv::BuiltInSampleMask});
+    if (shape.fragCoord) op(spv::OpDecorate, {16u, spv::DecorationBuiltIn, spv::BuiltInFragCoord});
+    if (shape.helper) op(spv::OpDecorate, {18u, spv::DecorationBuiltIn, spv::BuiltInHelperInvocation});
+    if (shape.sampleId) {
+        op(spv::OpDecorate, {20u, spv::DecorationBuiltIn, spv::BuiltInSampleId});
+        op(spv::OpDecorate, {20u, spv::DecorationFlat});
+    }
+    op(spv::OpTypeVoid, {2u});
+    op(spv::OpTypeFunction, {3u, 2u});
+    op(spv::OpTypeBool, {4u});
+    op(spv::OpConstantTrue, {4u, 5u});
+    op(spv::OpTypeInt, {6u, 32u, 0u});
+    op(spv::OpConstant, {6u, 7u, 1u});
+    op(spv::OpConstant, {6u, 25u, 0u});
+    op(spv::OpTypeArray, {8u, 6u, 7u});
+    op(spv::OpTypePointer, {9u, spv::StorageClassInput, 8u});
+    op(spv::OpTypePointer, {11u, spv::StorageClassOutput, 8u});
+    op(spv::OpTypeFloat, {13u, 32u});
+    op(spv::OpTypeVector, {14u, 13u, 4u});
+    op(spv::OpTypePointer, {15u, spv::StorageClassInput, 14u});
+    op(spv::OpTypePointer, {17u, spv::StorageClassInput, 4u});
+    op(spv::OpTypePointer, {19u, spv::StorageClassInput, 6u});
+    op(spv::OpTypePointer, {29u, spv::StorageClassOutput, 6u});
+    if (shape.maskInput) op(spv::OpVariable, {9u, 10u, spv::StorageClassInput});
+    if (shape.maskOutput) op(spv::OpVariable, {11u, 12u, spv::StorageClassOutput});
+    if (shape.fragCoord) op(spv::OpVariable, {15u, 16u, spv::StorageClassInput});
+    if (shape.helper) op(spv::OpVariable, {17u, 18u, spv::StorageClassInput});
+    if (shape.sampleId) op(spv::OpVariable, {19u, 20u, spv::StorageClassInput});
+    op(spv::OpFunction, {2u, 1u, spv::FunctionControlMaskNone, 3u});
+    op(spv::OpLabel, {21u});
+    if (shape.interlock) op(spv::OpBeginInvocationInterlockEXT, {});
+    if (shape.maskInput) {
+        op(spv::OpAccessChain, {19u, 26u, 10u, 25u});
+        op(spv::OpLoad, {6u, 27u, 26u});
+    }
+    if (shape.fragCoord) op(spv::OpLoad, {14u, 34u, 16u});
+    if (shape.helper) op(spv::OpLoad, {4u, 35u, 18u});
+    if (shape.sampleId) op(spv::OpLoad, {6u, 36u, 20u});
+    if (shape.phi) {
+        op(spv::OpSelectionMerge, {23u, spv::SelectionControlMaskNone});
+        op(spv::OpBranchConditional, {5u, 22u, 23u});
+        op(spv::OpLabel, {22u});
+        op(spv::OpBranch, {23u});
+        op(spv::OpLabel, {23u});
+        op(spv::OpPhi, {6u, 24u, 7u, 21u, 25u, 22u});
+    }
+    if (shape.maskOutput) {
+        op(spv::OpAccessChain, {29u, 28u, 12u, 25u});
+        op(spv::OpStore, {28u, 7u});
+    }
+    if (shape.interlock) op(spv::OpEndInvocationInterlockEXT, {});
+    op(spv::OpReturn, {});
+    op(spv::OpFunctionEnd, {});
+    return words;
+}
+
+void requireValidKeptModule(const std::vector<std::uint32_t>& words, const AgcDriver::Graphics::KeptPixelPatch& patch, const std::string& what) {
+    const auto problem = AgcDriver::Graphics::KeptPixelModuleProblem(words, patch);
+    Require(problem.empty(), what + ": " + problem);
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    std::string diagnostics;
+    spvtools::SpirvTools validator(words[1] >= 0x00010400u ? SPV_ENV_VULKAN_1_1_SPIRV_1_4 : SPV_ENV_VULKAN_1_1);
+    validator.SetMessageConsumer([&](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
+        if (message != nullptr) diagnostics += std::string(message) + '\n';
+    });
+    Require(validator.Validate(words.data(), words.size()), what + " is invalid SPIR-V:\n" + diagnostics);
+    ++keptModulesValidated;
+#endif
+}
+
+void requireMalformedKeptModule(const std::vector<std::uint32_t>& words, const AgcDriver::Graphics::KeptPixelPatch& patch, std::string_view reason, const std::string& what) {
+    const auto problem = AgcDriver::Graphics::KeptPixelModuleProblem(words, patch);
+    Require(problem.find(reason) != std::string::npos, what + " was not reported as '" + std::string(reason) + "' (" + (problem.empty() ? std::string("no problem") : problem) + ")");
+}
+
+std::vector<std::size_t> keptInstructions(const std::vector<std::uint32_t>& words, spv::Op op) {
+    std::vector<std::size_t> found;
+    for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0u; at += words[at] >> 16u) {
+        if (static_cast<spv::Op>(words[at] & 0xffffu) == op) found.push_back(at);
+    }
+    return found;
+}
+
+std::vector<std::uint32_t> withoutInstruction(std::vector<std::uint32_t> words, std::size_t at) {
+    const auto count = words[at] >> 16u;
+    words.erase(words.begin() + static_cast<std::ptrdiff_t>(at), words.begin() + static_cast<std::ptrdiff_t>(at + count));
+    return words;
+}
+
+std::vector<std::uint32_t> withPointerAfterItsVariable(const std::vector<std::uint32_t>& words) {
+    const auto functions = keptInstructions(words, spv::OpFunction);
+    for (const auto variable : keptInstructions(words, spv::OpVariable)) {
+        if (functions.empty() || variable > functions.front()) break;
+        for (const auto pointer : keptInstructions(words, spv::OpTypePointer)) {
+            if (words[pointer + 1] != words[variable + 1] || pointer > variable) continue;
+            const auto pointerCount = words[pointer] >> 16u;
+            const auto variableCount = words[variable] >> 16u;
+            std::vector<std::uint32_t> moved(words.begin(), words.begin() + static_cast<std::ptrdiff_t>(pointer));
+            moved.insert(moved.end(), words.begin() + static_cast<std::ptrdiff_t>(pointer + pointerCount), words.begin() + static_cast<std::ptrdiff_t>(variable + variableCount));
+            moved.insert(moved.end(), words.begin() + static_cast<std::ptrdiff_t>(pointer), words.begin() + static_cast<std::ptrdiff_t>(pointer + pointerCount));
+            moved.insert(moved.end(), words.begin() + static_cast<std::ptrdiff_t>(variable + variableCount), words.end());
+            return moved;
+        }
+    }
+    return {};
+}
+
+alignas(256) std::array<std::uint32_t, 4096> keptStores{};
+
+ShaderRecompiler::RecompileResult keptRecompiled(std::span<const std::uint32_t> code, std::uint32_t version, bool demote, std::uint8_t quadPixelMask, std::uint32_t shaderControl) {
+    auto queue = makeState();
+    queue.context[0x1b3] = 0x300u;
+    queue.context[0x1b4] = 0x300u;
+    queue.context[0x1b6] = 0u;
+    queue.context[0x1c5] = 9u;
+    queue.context[0x203] = shaderControl;
+    auto pixel = AgcDriver::Graphics::DecodePixelStageInfo(queue.context, IdentityExports);
+    pixel.quadPixelMask = quadPixelMask;
+    const auto address = reinterpret_cast<std::uintptr_t>(keptStores.data());
+    std::vector<std::uint32_t> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), static_cast<std::uint32_t>(sizeof(keptStores)), 0x31016facu};
+    static const std::array<std::uint32_t, 2> withDemote{spv::CapabilityShader, spv::CapabilityDemoteToHelperInvocation};
+    static const std::array<std::uint32_t, 1> plain{spv::CapabilityShader};
+    static const std::array<std::string_view, 1> demoteExtension{"SPV_EXT_demote_to_helper_invocation"};
+    ShaderRecompiler::RecompileRequest request{};
+    request.shader = {ShaderRecompiler::ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}};
+    request.context.waveSize = 64;
+    request.context.userData = userData;
+    request.context.pixel = pixel;
+    request.target.vulkanVersion = 0x00401000u;
+    request.target.spirvVersion = version;
+    request.target.subgroupSize = 64;
+    if (demote) {
+        request.target.supportedCapabilities = withDemote;
+        request.target.supportedExtensions = demoteExtension;
+    } else {
+        request.target.supportedCapabilities = plain;
+    }
+    request.layout.pushConstantSizeBytes = 128;
+    request.useCache = false;
+    return ShaderRecompiler::Recompile(request);
+}
+
+void keptPixelPatchTests() {
+    using namespace AgcDriver::Graphics;
+    alignas(256) static constexpr std::array<std::uint32_t, 12> storingPixel{
+        0x7e040f00u, 0x7e060f01u, 0x34060686u, 0x4a040702u, 0x34040482u, 0x7e080281u, 0xe0705000u, 0x80000402u,
+        0x7e0e02f2u, 0xf800180fu, 0x07070707u, 0xbf810000u,
+    };
+    const auto counter = [](std::uint8_t kept, bool coverage, bool perSample, bool subgroupSum) {
+        KeptPixelPatch patch;
+        patch.counted = true;
+        patch.keptPixels = kept;
+        patch.coverage = coverage;
+        patch.perSample = perSample;
+        patch.subgroupSum = subgroupSum;
+        return patch;
+    };
+    std::size_t patched = 0;
+    for (const auto version : {0x00010300u, 0x00010400u}) {
+        for (const bool demote : {false, true}) {
+            const auto masked = keptRecompiled(storingPixel, version, demote, 0x9u, 0x10u);
+            const auto& words = masked.spirv.Words();
+            const auto facts = ScanKeptPixelModule(words);
+            Require(facts.problem.empty() && facts.version == version && facts.demote == demote && !facts.earlyFragmentTests, "the quad-masked storing program did not scan as a fragment module without early tests: " + facts.problem);
+            for (const bool coverage : {false, true}) {
+                for (const bool perSample : {false, true}) {
+                    if (perSample && !coverage) continue;
+                    for (const bool subgroupSum : {false, true}) {
+                        const auto what = "the counter at the entry of the quad-masked storing program at SPIR-V " + std::to_string(version >> 16u) + "." + std::to_string((version >> 8u) & 0xffu) + (demote ? " with demote" : "") + (coverage ? ", post-depth coverage" : "") + (perSample ? " per sample" : "") + (subgroupSum ? ", subgroup sums" : "");
+                        const auto patch = counter(0x9u, coverage, perSample, subgroupSum);
+                        const auto counted = WithKeptPixelCounter(words, patch);
+                        requireValidKeptModule(counted, patch, what);
+                        Require(counted[3] > words[3], what + " did not raise the id bound");
+                        Require(keptInstructions(counted, spv::OpIsHelperInvocationEXT).size() == (demote ? 1u : 0u), what + " did not test helpers with OpIsHelperInvocationEXT exactly when the module demotes");
+                        Require(keptInstructions(counted, spv::OpGroupNonUniformIAdd).size() == (subgroupSum ? 1u : 0u) && keptInstructions(counted, spv::OpAtomicIAdd).size() == 2u, what + " did not add its count with one subgroup sum and a carried atomic");
+                        patched += 1;
+                    }
+                }
+            }
+        }
+    }
+    for (const bool phi : {false, true}) {
+        for (const bool interlock : {false, true}) {
+            for (const bool builtins : {false, true}) {
+                for (const auto version : {0x00010300u, 0x00010400u}) {
+                    KeptModuleShape shape;
+                    shape.version = version;
+                    shape.phi = phi;
+                    shape.interlock = interlock;
+                    shape.fragCoord = builtins;
+                    shape.helper = builtins;
+                    shape.sampleId = builtins;
+                    const auto what = std::string("a hand-made module") + (phi ? " with a phi of the entry block" : "") + (interlock ? " with an interlock" : "") + (builtins ? " that declares the built-ins the counter reads" : " without the built-ins the counter reads") + " at SPIR-V 1." + std::to_string((version >> 8u) & 0xffu);
+                    const auto words = keptModule(shape);
+                    const auto patch = counter(0x6u, true, true, true);
+                    const auto counted = WithKeptPixelCounter(words, patch);
+                    requireValidKeptModule(counted, patch, what);
+                    if (phi) {
+                        const auto phis = keptInstructions(counted, spv::OpPhi);
+                        Require(phis.size() == 1u && counted[phis[0] + 4u] != 21u, what + ": the phi still names the split entry block");
+                        auto stale = counted;
+                        stale[phis[0] + 4u] = 21u;
+                        requireMalformedKeptModule(stale, patch, "phi still names the split entry block", what + " with its phi parent left on the entry block");
+                    }
+                    if (interlock) {
+                        const auto begin = keptInstructions(counted, spv::OpBeginInvocationInterlockEXT);
+                        Require(begin.size() == 1u, what + " lost its interlock");
+                        auto moved = withoutInstruction(counted, begin[0]);
+                        const auto entryLabel = keptInstructions(moved, spv::OpLabel);
+                        Require(!entryLabel.empty(), what + " has no label");
+                        moved.insert(moved.begin() + static_cast<std::ptrdiff_t>(entryLabel[0] + 2u), (1u << 16u) | static_cast<std::uint32_t>(spv::OpBeginInvocationInterlockEXT));
+                        requireMalformedKeptModule(moved, patch, "interlock begins inside", what + " with the interlock begun before the count's merge");
+                    }
+                    if (builtins) {
+                        Require(keptInstructions(counted, spv::OpVariable).size() == keptInstructions(words, spv::OpVariable).size() + 2u, what + " declared built-ins the module had again (only the cell and the sample mask are new)");
+                    }
+                    patched += 1;
+                }
+            }
+        }
+    }
+    {
+        KeptModuleShape shape;
+        shape.version = 0x00010400u;
+        shape.demote = true;
+        const auto patch = counter(0x1u, true, false, true);
+        const auto counted = WithKeptPixelCounter(keptModule(shape), patch);
+        requireValidKeptModule(counted, patch, "a demoting hand-made module at SPIR-V 1.4");
+        const auto modes = keptInstructions(counted, spv::OpExecutionMode);
+        for (const auto at : modes) {
+            if (counted[at + 2] != spv::ExecutionModePostDepthCoverage) continue;
+            requireMalformedKeptModule(withoutInstruction(counted, at), patch, "PostDepthCoverage", "a counted module without PostDepthCoverage");
+        }
+        for (const auto at : keptInstructions(counted, spv::OpCapability)) {
+            if (counted[at + 1] == spv::CapabilityDemoteToHelperInvocation) requireMalformedKeptModule(withoutInstruction(counted, at), patch, "OpIsHelperInvocationEXT lacks", "a counted module that queries helpers without the demote capability");
+            if (counted[at + 1] == spv::CapabilityGroupNonUniformArithmetic) requireMalformedKeptModule(withoutInstruction(counted, at), patch, "GroupNonUniformArithmetic", "a counted module that sums a subgroup without the arithmetic capability");
+        }
+        auto stale = counted;
+        stale[3] = keptModule(shape)[3];
+        requireMalformedKeptModule(stale, patch, "outside the bound", "a counted module with the original id bound");
+        auto twice = counted;
+        const auto function = keptInstructions(twice, spv::OpFunction).front();
+        twice.insert(twice.begin() + static_cast<std::ptrdiff_t>(function), {(4u << 16u) | static_cast<std::uint32_t>(spv::OpTypeInt), twice[3], 32u, 0u});
+        ++twice[3];
+        requireMalformedKeptModule(twice, patch, "declared twice", "a counted module with a second 32-bit unsigned integer type");
+        const auto entryPoint = keptInstructions(counted, spv::OpEntryPoint).front();
+        auto unlisted = counted;
+        const auto count = unlisted[entryPoint] >> 16u;
+        unlisted.erase(unlisted.begin() + static_cast<std::ptrdiff_t>(entryPoint + count - 1u));
+        unlisted[entryPoint] = ((count - 1u) << 16u) | static_cast<std::uint32_t>(spv::OpEntryPoint);
+        requireMalformedKeptModule(unlisted, patch, "missing from the entry point's interface", "a counted module whose entry point lost its last interface variable");
+        const auto early = WithEarlyFragmentTests(counted);
+        requireMalformedKeptModule(early, patch, "EarlyFragmentTests 2 times", "a counted module with early tests declared twice");
+        const auto reordered = withPointerAfterItsVariable(counted);
+        Require(!reordered.empty(), "the counted module has no variable after its pointer type");
+        requireMalformedKeptModule(reordered, patch, "before it is defined", "a counted module whose variable comes before its pointer type");
+    }
+    {
+        KeptModuleShape shape;
+        shape.version = 0x00010300u;
+        shape.demote = true;
+        const auto patch = counter(0x1u, false, false, false);
+        const auto counted = WithKeptPixelCounter(keptModule(shape), patch);
+        requireValidKeptModule(counted, patch, "a demoting hand-made module at SPIR-V 1.3");
+        for (const auto at : keptInstructions(counted, spv::OpExtension)) requireMalformedKeptModule(withoutInstruction(counted, at), patch, "SPV_EXT_demote_to_helper_invocation extension", "a SPIR-V 1.3 count that queries helpers without the demote extension");
+    }
+    {
+        KeptModuleShape shape;
+        shape.earlyTests = true;
+        const auto patch = counter(0x1u, false, false, true);
+        const auto counted = WithKeptPixelCounter(keptModule(shape), patch);
+        requireValidKeptModule(counted, patch, "a hand-made module that already declares early tests");
+        Require(keptInstructions(counted, spv::OpExecutionMode).size() == keptInstructions(keptModule(shape), spv::OpExecutionMode).size(), "a module with early tests got them declared again");
+    }
+    {
+        const auto patch = counter(0x0u, false, false, false);
+        const auto counted = WithKeptPixelCounter(keptModule({}), patch);
+        requireValidKeptModule(counted, patch, "a module under a mask that keeps no pixel");
+        Require(keptInstructions(counted, spv::OpAtomicIAdd).size() == 2u && keptInstructions(counted, spv::OpGroupNonUniformIAdd).empty(), "a module under a mask that keeps no pixel lost its never-taken count");
+    }
+    {
+        const auto listed = keptModule({.sampleId = true});
+        Require(ScanKeptPixelModule(listed).shadesPerSample, "a module whose entry point lists its sample index does not scan as shading per sample");
+        auto unlisted = listed;
+        for (const auto at : keptInstructions(unlisted, spv::OpLoad)) {
+            if (unlisted[at + 3] != 20u) continue;
+            unlisted = withoutInstruction(unlisted, at);
+            break;
+        }
+        const auto entryPoint = keptInstructions(unlisted, spv::OpEntryPoint).front();
+        const auto count = unlisted[entryPoint] >> 16u;
+        Require(unlisted[entryPoint + count - 1u] == 20u, "the sample index is not the last interface variable of the hand-made module");
+        unlisted.erase(unlisted.begin() + static_cast<std::ptrdiff_t>(entryPoint + count - 1u));
+        unlisted[entryPoint] = ((count - 1u) << 16u) | static_cast<std::uint32_t>(spv::OpEntryPoint);
+        Require(!ScanKeptPixelModule(unlisted).shadesPerSample, "a module that declares a sample index its entry point does not list scans as shading per sample (Vulkan shades per sample only for one in the interface)");
+    }
+    expectFailure([&] { static_cast<void>(WithKeptPixelCounter(keptModule({.version = 0x00010200u}), counter(0x1u, false, false, false))); }, "older than 1.3");
+    expectFailure([&] { static_cast<void>(WithKeptPixelCounter(keptModule({}), KeptPixelPatch{})); }, "counts nothing");
+    std::cout << "kept-pixel counter patch tests passed: " << patched << " patched modules, " << keptModulesValidated << " checked by spirv-val" << '\n';
+}
+
+void keptPixelEligibilityTests() {
+    using namespace AgcDriver::Graphics;
+    using Stage = ShaderRecompiler::ShaderStage;
+    Context context{};
+    context.pushDescriptors = true;
+    context.postDepthCoverage = true;
+    context.sampleRateShading = true;
+    context.limits.maxBoundDescriptorSets = 8;
+    context.limits.maxPerStageDescriptorStorageBuffers = 64;
+    context.limits.maxDescriptorSetStorageBuffers = 64;
+    context.limits.maxPerStageResources = 128;
+    context.subgroup.supportedStages = VK_SHADER_STAGE_FRAGMENT_BIT;
+    context.subgroup.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    ShaderRecompiler::DescriptorBinding written{};
+    written.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+    written.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+    written.count = 1;
+    written.bufferWritten = {true};
+    ShaderRecompiler::RecompileResult vertex;
+    vertex.spirv = keptModule({});
+    const auto program = [&](const KeptModuleShape& shape, bool writes) {
+        ShaderRecompiler::RecompileResult result;
+        result.spirv = keptModule(shape);
+        if (writes) result.bindings.push_back(written);
+        return result;
+    };
+    struct Case {
+        std::string what;
+        State state;
+        KeptModuleShape shape;
+        bool needed;
+        std::string_view refusal;
+        KeptPixelPatch patch;
+        std::function<void(Context&)> device;
+        bool stencilReplay = false;
+        bool writes = true;
+    };
+    State masked{};
+    masked.quadSampleMask = {1, 0, 0, 0};
+    masked.pixelEarlyZ = true;
+    masked.depth = DepthTarget{};
+    masked.depthTest = true;
+    const auto counted = [](std::uint8_t kept, bool coverage, bool perSample, bool subgroupSum) { return KeptPixelPatch{true, kept, coverage, perSample, subgroupSum}; };
+    auto msaa = masked;
+    msaa.samples = 4;
+    msaa.quadSampleMask = {0xf, 0, 0, 0xf};
+    auto perSample = msaa;
+    perSample.perSampleShading = true;
+    auto bounds = msaa;
+    bounds.depthBoundsTest = true;
+    auto merged = masked;
+    merged.samples = 4;
+    merged.quadSampleMask = {0xf, 0, 0, 0xf};
+    merged.mergedCoverage = true;
+    auto partial = msaa;
+    partial.quadSampleMask = {0x3, 0, 0, 0xf};
+    auto uniformZero = masked;
+    uniformZero.perSampleShading = true;
+    uniformZero.quadSampleMask = {0, 0, 0, 0};
+    auto late = masked;
+    late.pixelEarlyZ = false;
+    auto untested = masked;
+    untested.depthTest = false;
+    auto uniform = msaa;
+    uniform.quadSampleMask = {5, 5, 5, 5};
+    auto maskedDiscard = masked;
+    maskedDiscard.rasterizerDiscard = true;
+    const KeptModuleShape plain{};
+    const std::vector<Case> cases{
+        {"a quad-masked early-Z storing draw at one sample", masked, plain, true, {}, counted(0x1u, false, false, true)},
+        {"a quad-masked draw at 4x", msaa, plain, true, {}, counted(0x9u, true, false, true)},
+        {"a quad-masked draw at 4x shaded per sample", perSample, plain, true, {}, counted(0x9u, true, true, true)},
+        {"a quad-masked draw at 4x whose program reads its sample index", msaa, KeptModuleShape{.sampleId = true}, true, {}, counted(0x9u, true, true, true)},
+        {"a quad-masked draw at 4x on a device without post-depth coverage", msaa, plain, true, "VK_EXT_post_depth_coverage", {}, [](Context& device) { device.postDepthCoverage = false; }},
+        {"a quad-masked draw at 4x shaded per sample on a device without sample rate shading", perSample, plain, true, "sampleRateShading", {}, [](Context& device) { device.sampleRateShading = false; }},
+        {"a quad-masked draw at 4x whose program reads its coverage", msaa, KeptModuleShape{.maskInput = true}, true, "reads its coverage", {}},
+        {"a quad-masked draw at 4x with a depth bounds test", bounds, plain, true, "depth bounds test", {}},
+        {"a quad-masked draw at 4x whose mask keeps some but not all samples of a pixel", partial, plain, true, "some but not all of its samples", {}},
+        {"a quad-masked draw whose program writes a sample mask", masked, KeptModuleShape{.maskOutput = true}, true, "writes a sample mask", {}},
+        {"a quad-masked overrasterized draw", merged, plain, true, "reduces a multisampled coverage", {}},
+        {"a quad-masked draw on a device without push descriptors", masked, plain, true, "VK_KHR_push_descriptor", {}, [](Context& device) { device.pushDescriptors = false; }},
+        {"a quad-masked draw on a device with five descriptor sets", masked, plain, true, "descriptor sets", {}, [](Context& device) { device.limits.maxBoundDescriptorSets = KeptPixelDescriptorSet; }},
+        {"a quad-masked draw on a device without room for another storage buffer", masked, plain, true, "storage buffer limits", {}, [](Context& device) { device.limits.maxPerStageDescriptorStorageBuffers = 1; }},
+        {"a quad-masked draw on a device without subgroup sums", masked, plain, true, {}, counted(0x1u, false, false, false), [](Context& device) { device.subgroup.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT; }},
+        {"a quad-masked stencil replay", masked, plain, true, "replays stencil references", {}, {}, true},
+        {"a quad-masked draw of a SPIR-V 1.2 program", masked, KeptModuleShape{.version = 0x00010200u}, true, "older than 1.3", {}},
+        {"a uniform empty mask applied in the program", uniformZero, KeptModuleShape{.maskOutput = true}, true, {}, counted(0x0u, false, false, false), [](Context& device) { device.staticSampleMaskStopsShading = false; }},
+        {"a quad-masked draw with the rasterizer discarded", maskedDiscard, plain, false, {}, {}},
+        {"a quad-masked draw under late tests", late, plain, false, {}, {}},
+        {"a quad-masked early-Z draw without a depth, stencil or depth bounds test", untested, plain, false, {}, {}},
+        {"a quad-masked early-Z draw whose program writes no memory", masked, plain, false, {}, {}, {}, false, false},
+        {"a uniform mask the pipeline applies", uniform, plain, false, {}, {}},
+    };
+    for (const auto& test : cases) {
+        auto device = context;
+        if (test.device) test.device(device);
+        auto fragment = program(test.shape, test.writes);
+        if (test.stencilReplay) fragment.stencilReferences = {1u};
+        const std::array<CompiledShader, 2> shaders{{{Stage::Vertex, &vertex, 0}, {Stage::Fragment, &fragment, 0}}};
+        Require(NeedsKeptPixelCount(device, test.state, shaders) == test.needed, test.what + (test.needed ? " does not need its pixel program to count its samples" : " needs its pixel program to count its samples"));
+        const auto refusal = KeptPixelCounterRefusal(device, test.state, shaders);
+        const auto patch = KeptPixelPatchFor(device, test.state, shaders);
+        if (!test.needed) {
+            Require(!patch.counted, test.what + " was patched");
+            continue;
+        }
+        if (!test.refusal.empty()) {
+            Require(refusal.find(test.refusal) != std::string::npos && !patch.counted, test.what + " was not refused for '" + std::string(test.refusal) + "' (" + refusal + ")");
+            continue;
+        }
+        Require(refusal.empty(), test.what + " was refused: " + refusal);
+        Require(patch == test.patch, test.what + ": the patch counts kept pixels 0x" + std::to_string(patch.keptPixels) + " with coverage " + std::to_string(patch.coverage) + ", per sample " + std::to_string(patch.perSample) + " and subgroup sums " + std::to_string(patch.subgroupSum));
+    }
+    Require(KeptPixelBits(uniformZero) == 0u && QuadPixelMask(uniformZero) == 0xfu, "the kept pixels of a uniform empty mask are not taken from the per-pixel masks");
+    std::cout << "kept-pixel counter eligibility tests passed: " << cases.size() << " cases" << '\n';
 }
 
 void DepthRemapTests() {
@@ -15226,6 +15697,114 @@ void pipelineJournalReplayPriorityTests() {
 }
 #endif
 
+void keptPixelKeyTests() {
+    using namespace AgcDriver::Graphics;
+    using Stage = ShaderRecompiler::ShaderStage;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.pushDescriptors = true;
+    context.postDepthCoverage = true;
+    context.sampleRateShading = true;
+    context.limits.maxBoundDescriptorSets = 8;
+    context.limits.maxColorAttachments = 8;
+    context.limits.maxPushConstantsSize = 256;
+    context.subgroup.supportedStages = VK_SHADER_STAGE_FRAGMENT_BIT;
+    context.subgroup.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    {
+        DescriptorCache cache(context);
+        context.descriptorCache = &cache;
+        ShaderRecompiler::RecompileResult vertex;
+        vertex.spirv = keptModule({});
+        vertex.runtimeAbiVersion = ShaderRecompiler::RuntimeAbi::Version;
+        ShaderRecompiler::RecompileResult storing;
+        storing.spirv = keptModule({});
+        storing.runtimeAbiVersion = ShaderRecompiler::RuntimeAbi::Version;
+        auto written = makeBinding(Role::GuestBuffers, 0, 1, std::vector<std::uint32_t>(4));
+        written.bufferWritten = {true};
+        storing.bindings.push_back(std::move(written));
+        const std::array<CompiledShader, 2> shaders{{{Stage::Vertex, &vertex, 0}, {Stage::Fragment, &storing, 0}}};
+        State base{};
+        base.stages = {ShaderPath::Vertex, 0u, 64u, 64u, std::nullopt, std::nullopt};
+        ColorTarget color{};
+        color.format = VK_FORMAT_R16_UINT;
+        color.extent = {64, 32};
+        color.bytes = 64 * 32 * 2;
+        color.componentMapping = 0xe4;
+        base.color = color;
+        base.colors = {color};
+        base.hasColorTarget = true;
+        VkPipelineColorBlendAttachmentState blend{};
+        blend.colorWriteMask = 0xf;
+        base.blends = {blend};
+        base.blend = blend;
+        base.depth = DepthTarget{};
+        base.depth->format = VK_FORMAT_D32_SFLOAT;
+        base.depth->samples = 1;
+        base.depthTest = true;
+        base.depthCompare = VK_COMPARE_OP_LESS;
+        base.renderExtent = {64, 32};
+        base.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        base.viewport = {0, 32, 64, -32, 0, 1};
+        base.scissor = {{0, 0}, {64, 32}};
+        base.cullMode = VK_CULL_MODE_NONE;
+        base.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        auto masked = base;
+        masked.pixelEarlyZ = true;
+        masked.quadSampleMask = {1, 0, 0, 0};
+        const VertexInputLayout input{};
+        const auto keyOf = [&](const Context& device, const State& state) {
+            const auto layouts = DescribeSetLayouts(device, shaders);
+            std::vector<std::byte> key;
+            BuildPipelineStoreKey(key, device, state, input, layouts.View(), shaders, VK_IMAGE_LAYOUT_GENERAL);
+            Require(!key.empty(), "a kept-pixel key test configuration has no store key");
+            return key;
+        };
+        const auto differs = [&](const Context& firstDevice, const State& first, const Context& secondDevice, const State& second, const std::string& what) {
+            Require(KeptPixelPatchFor(firstDevice, first, shaders) != KeptPixelPatchFor(secondDevice, second, shaders), what + " did not change the kept-pixel patch");
+            Require(keyOf(firstDevice, first) != keyOf(secondDevice, second), what + " changed the kept-pixel patch but not the pipeline store key");
+        };
+        Require(KeptPixelPatchFor(context, masked, shaders).counted, "the key tests' quad-masked draw is not counted in its program");
+        auto other = masked;
+        other.quadSampleMask = {0, 1, 0, 0};
+        differs(context, masked, context, other, "another pixel of the quad kept");
+        auto msaa = masked;
+        msaa.samples = 4;
+        msaa.depth->samples = 4;
+        msaa.quadSampleMask = {0xf, 0, 0, 0xf};
+        auto perSample = msaa;
+        perSample.perSampleShading = true;
+        differs(context, msaa, context, perSample, "per-sample shading at 4x");
+        auto withoutCoverage = context;
+        withoutCoverage.postDepthCoverage = false;
+        differs(context, msaa, withoutCoverage, msaa, "a device without post-depth coverage");
+        auto withoutPush = context;
+        withoutPush.pushDescriptors = false;
+        differs(context, masked, withoutPush, masked, "a device without push descriptors");
+        auto noSubgroups = context;
+        noSubgroups.subgroup.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
+        differs(context, masked, noSubgroups, masked, "a device without subgroup sums");
+        for (const auto& [state, what] : {std::pair{masked, std::string("a quad-masked storing draw")}, std::pair{msaa, std::string("a 4x quad-masked storing draw")}}) {
+            auto killed = state;
+            killed.pixelKill = !killed.pixelKill;
+            killed.alphaToCoverage = true;
+            Require(KeptPixelPatchFor(context, killed, shaders) == KeptPixelPatchFor(context, state, shaders), what + ": the patch read KILL_ENABLE or alpha-to-coverage, which the pipeline key does not hold");
+            const auto layouts = DescribeSetLayouts(context, shaders);
+            const auto recipe = MakeGraphicsPipelineRecipe(state, input, layouts.View(), shaders, VK_IMAGE_LAYOUT_GENERAL);
+            GraphicsPipelineRecipe decoded;
+            Require(DecodeGraphicsPipelineRecipe(EncodeGraphicsPipelineRecipe(recipe), decoded), what + ": the recipe does not decode");
+            const PipelineSetLayouts decodedLayouts{layouts.layouts.main, layouts.layouts.fragment, decoded.splitSets, decoded.mainLayoutKey, decoded.fragmentLayoutKey};
+            std::vector<std::byte> canonical, replayed;
+            BuildPipelineStoreKey(canonical, context, recipe.state, recipe.vertexInput, layouts.View(), shaders, VK_IMAGE_LAYOUT_GENERAL);
+            BuildPipelineStoreKey(replayed, context, decoded.state, decoded.vertexInput, decodedLayouts, shaders, decoded.attachmentLayout);
+            Require(keyOf(context, state) == canonical && canonical == replayed, what + ": the canonical or the replayed pipeline state keys another pipeline");
+            Require(KeptPixelPatchFor(context, decoded.state, shaders) == KeptPixelPatchFor(context, state, shaders), what + ": the replayed state is patched differently");
+        }
+        context.descriptorCache = nullptr;
+    }
+    std::cout << "kept-pixel counter key tests passed" << '\n';
+}
+
 void pipelineJournalTests(bool longPath = false, bool extended = false) {
     using namespace AgcDriver::Graphics;
     using Stage = ShaderRecompiler::ShaderStage;
@@ -16811,6 +17390,9 @@ int main(int argc, char** argv) {
         UnwrittenDepthPlaneTests();
         depthCopyFormatTests();
         quadPixelMaskTests();
+        keptPixelPatchTests();
+        keptPixelEligibilityTests();
+        keptPixelKeyTests();
         ShaderStageTests();
         UnsupportedTessellationFieldTests();
         NggVertexWorkgroupTests();

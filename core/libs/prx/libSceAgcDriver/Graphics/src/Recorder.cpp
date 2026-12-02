@@ -216,7 +216,9 @@ constexpr VkDeviceSize DumpListOffset = 16 + 8 * SegmentFoldCapacity;
 constexpr std::uint32_t SampleDumpPushBytes = 40;
 constexpr std::uint32_t ShaderSampleSlots = 256;
 constexpr std::size_t ShaderSampleTracePrograms = 8;
-std::atomic<std::uint64_t> dumpsQueued{0}, dumpsQueuedInPass{0}, dumpsAtOnce{0}, segmentsClosed{0}, dumpFolds{0}, capacityFolds{0};
+std::atomic<std::uint64_t> dumpsQueued{0}, dumpsQueuedInPass{0}, dumpsAtOnce{0}, segmentsClosed{0}, dumpFolds{0}, capacityFolds{0}, keptPixelCells{0}, inexactDraws{0};
+std::atomic<bool> inexactDrawReported{false};
+constexpr std::uint32_t KeptCellsPerBlock = 64;
 std::atomic<std::int64_t> traceShaderSamplesLeft{[] {
     const char* text = std::getenv("APS5_TRACE_SHADER_SAMPLES");
     return text != nullptr ? static_cast<std::int64_t>(std::strtoll(text, nullptr, 10)) : std::int64_t{0};
@@ -2655,7 +2657,7 @@ void reportBarriers() {
         AgcDriver::ProfilePrint_nid_no_patch("; validate: would emit %llu (%s) + %llu batch ends, would skip %llu; emitted/skipped by class:%s", static_cast<unsigned long long>(emitted), kinds.c_str() + 1, static_cast<unsigned long long>(validateBatchEnds.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(skipped), classes.c_str());
     }
     AgcDriver::ProfilePrint_nid_no_patch("\n");
-    AgcDriver::ProfilePrint_nid_no_patch("[samples] occlusion dumps (cumulative): %llu queued (%llu inside an open pass), %llu recorded at once; %llu segments closed; %llu folds of queued dumps, %llu at capacity\n", static_cast<unsigned long long>(dumpsQueued.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpsQueuedInPass.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpsAtOnce.load(std::memory_order_relaxed)), static_cast<unsigned long long>(segmentsClosed.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpFolds.load(std::memory_order_relaxed)), static_cast<unsigned long long>(capacityFolds.load(std::memory_order_relaxed)));
+    AgcDriver::ProfilePrint_nid_no_patch("[samples] occlusion dumps (cumulative): %llu queued (%llu inside an open pass), %llu recorded at once; %llu segments closed; %llu folds of queued dumps, %llu at capacity; %llu kept-pixel cells; %llu inexact draws\n", static_cast<unsigned long long>(dumpsQueued.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpsQueuedInPass.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpsAtOnce.load(std::memory_order_relaxed)), static_cast<unsigned long long>(segmentsClosed.load(std::memory_order_relaxed)), static_cast<unsigned long long>(dumpFolds.load(std::memory_order_relaxed)), static_cast<unsigned long long>(capacityFolds.load(std::memory_order_relaxed)), static_cast<unsigned long long>(keptPixelCells.load(std::memory_order_relaxed)), static_cast<unsigned long long>(inexactDraws.load(std::memory_order_relaxed)));
 }
 
 }
@@ -2996,6 +2998,8 @@ std::uint64_t Recorder::SamplesTotal() {
     std::uint64_t hardware = 0, shader = 0;
     std::size_t hardwareSegments = 0, shaderReads = 0;
     for (const auto& segment : pendingSamples) {
+        // A kept-pixel cell stands in for the occlusion query of its draws, so the trace counts it
+        // with the query segments; only the merging-kill shader counter's copies are shader reads.
         const bool counted = segment.counted != VK_NULL_HANDLE;
         (counted ? shader : hardware) += segmentSamples(segment);
         ++(counted ? shaderReads : hardwareSegments);
@@ -3026,6 +3030,10 @@ std::uint64_t Recorder::SamplesTotal() {
 
 std::uint64_t Recorder::segmentSamples(const SampleSegment& segment) {
     std::uint64_t samples = 0;
+    if (segment.KeptCell()) {
+        std::memcpy(&samples, segment.cellHost, sizeof(samples));
+        return samples;
+    }
     if (segment.counted != VK_NULL_HANDLE) {
         const auto slots = static_cast<Buffer*>(segment.pool.get())->Bytes();
         std::memcpy(&samples, slots.data() + sizeof(samples) * segment.slot, sizeof(samples));
@@ -3115,6 +3123,13 @@ void Recorder::settleShaderSamples() {
     CountBarriers(CommandClass::Copy, barriers);
     open->shaderSamples = true;
     shaderSamplesDirty = false;
+}
+
+bool Recorder::NoteUncountedDraw(VkCommandBuffer commands) {
+    if (open == nullptr || !countingSamples || commands != open->commands) return true;
+    if (!segmentMode()) return !open->sampleActive;
+    if (open->segmentActive) endSegment(*open);
+    return true;
 }
 
 void Recorder::NoteDrawTraceToken(std::uint64_t token) noexcept {
@@ -3273,7 +3288,13 @@ bool Recorder::QueuesSampleDumps() const {
 }
 
 Recorder::SampleDumpStatistics Recorder::SampleDumpCounts() {
-    return SampleDumpStatistics{dumpsQueued.load(std::memory_order_relaxed), dumpsQueuedInPass.load(std::memory_order_relaxed), dumpsAtOnce.load(std::memory_order_relaxed), segmentsClosed.load(std::memory_order_relaxed), dumpFolds.load(std::memory_order_relaxed), capacityFolds.load(std::memory_order_relaxed)};
+    return SampleDumpStatistics{dumpsQueued.load(std::memory_order_relaxed), dumpsQueuedInPass.load(std::memory_order_relaxed), dumpsAtOnce.load(std::memory_order_relaxed), segmentsClosed.load(std::memory_order_relaxed), dumpFolds.load(std::memory_order_relaxed), capacityFolds.load(std::memory_order_relaxed), keptPixelCells.load(std::memory_order_relaxed), inexactDraws.load(std::memory_order_relaxed)};
+}
+
+void Recorder::NoteInexactSampledDraw(const std::string& state) {
+    inexactDraws.fetch_add(1, std::memory_order_relaxed);
+    if (inexactDrawReported.exchange(true, std::memory_order_relaxed)) return;
+    std::fprintf(stderr, "[samples] inexact: %s\n", state.c_str());
 }
 
 bool Recorder::segmentSlotReady(const Batch& batch) const {
@@ -3291,6 +3312,48 @@ void Recorder::PrepareSampleSlot() {
 
 void Recorder::EndPassSamples() {
     if (open != nullptr && open->segmentActive) endSegment(*open);
+}
+
+KeptPixelCell Recorder::CellForCountedDraw(VkCommandBuffer commands) {
+    GuestMemory::AssertGpuLockHeld("Recorder::CellForCountedDraw");
+    Require(countingSamples && segmentMode(), "a draw that counts its samples in its pixel program needs occlusion segments, and this recorder counts samples with one query per batch");
+    Require(open != nullptr && commands == open->commands, "a draw that counts its samples in its pixel program is recorded outside the batch's primary command buffer");
+    if (open->segmentActive) endSegment(*open);
+    if (!open->keptCellLive) {
+        const auto stride = std::max<VkDeviceSize>(16, context.limits.minStorageBufferOffsetAlignment);
+        if (open->keptCells == nullptr || open->keptCellNext == KeptCellsPerBlock) {
+            const auto bytes = static_cast<std::size_t>(stride * KeptCellsPerBlock);
+            const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            constexpr auto deviceLocalHost = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            std::shared_ptr<Buffer> block;
+            if (keptCellMemory == 0) {
+                try {
+                    block = std::make_shared<Buffer>(context, bytes, usage, deviceLocalHost);
+                    keptCellMemory = 1;
+                } catch (const std::exception&) {
+                    keptCellMemory = 2;
+                }
+            } else if (keptCellMemory == 1) {
+                block = std::make_shared<Buffer>(context, bytes, usage, deviceLocalHost);
+            }
+            if (block == nullptr) block = std::make_shared<Buffer>(context, bytes, usage);
+            std::memset(block->Bytes().data(), 0, bytes);
+            open->kept.push_back(block);
+            open->keptCells = std::move(block);
+            open->keptCellNext = 0;
+        }
+        const auto offset = stride * open->keptCellNext++;
+        auto* host = open->keptCells->Bytes().data() + offset;
+        const std::uint32_t armed = 1;
+        std::memcpy(host + 8, &armed, sizeof(armed));
+        reserveSampleRestore(*open);
+        pendingSamples.push_back({open->keptCells, VK_NULL_HANDLE, 0, open->sampleBatch, VK_NULL_HANDLE, open->keptCells->Handle(), offset, host});
+        open->keptCell = {open->keptCells->Handle(), offset};
+        open->keptCellLive = true;
+        keptPixelCells.fetch_add(1, std::memory_order_relaxed);
+    }
+    open->hostReadOwed = true;
+    return open->keptCell;
 }
 
 void Recorder::RecordUncounted(const std::function<void(CommandState&)>& record) {
@@ -3352,10 +3415,14 @@ void Recorder::endSegment(Batch& batch) {
 
 void Recorder::copySegments(VkCommandBuffer commands, std::uint32_t count) {
     Require(count <= pendingSamples.size() && count <= SegmentFoldCapacity, "occlusion segments exceed the fold capacity");
+    if (std::any_of(pendingSamples.begin(), pendingSamples.begin() + count, [](const SampleSegment& segment) { return segment.KeptCell(); })) {
+        recordBarrier(commands, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        CountBarriers(CommandClass::Copy);
+    }
     for (std::uint32_t i = 0; i < count;) {
         const auto& first = pendingSamples[i];
         std::uint32_t run = 1;
-        while (first.counted == VK_NULL_HANDLE && i + run < count && pendingSamples[i + run].handle == first.handle && pendingSamples[i + run].slot == first.slot + run) ++run;
+        while (first.Query() && i + run < count && pendingSamples[i + run].handle == first.handle && pendingSamples[i + run].slot == first.slot + run) ++run;
         copySegment(commands, first, i, run);
         i += run;
     }
@@ -3363,6 +3430,11 @@ void Recorder::copySegments(VkCommandBuffer commands, std::uint32_t count) {
 
 void Recorder::copySegment(VkCommandBuffer commands, const SampleSegment& segment, std::uint32_t index, std::uint32_t run) {
     const auto target = 16 + 8 * static_cast<VkDeviceSize>(index);
+    if (segment.KeptCell()) {
+        const VkBufferCopy region{segment.cellOffset, target, sizeof(std::uint64_t)};
+        context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, segment.cellBuffer, sampleCounter->Handle(), 1, &region);
+        return;
+    }
     if (segment.counted != VK_NULL_HANDLE) {
         const VkBufferCopy region{sizeof(std::uint64_t) * static_cast<VkDeviceSize>(segment.slot), target, sizeof(std::uint64_t)};
         context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, segment.counted, sampleCounter->Handle(), 1, &region);
@@ -3467,6 +3539,11 @@ void Recorder::foldSamples(Batch& batch, VkDeviceAddress target, std::uint32_t b
     do {
         const auto count = static_cast<std::uint32_t>(std::min<std::size_t>(SampleFoldCapacity, pendingSamples.size() - done));
         if (done != 0) recordBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const auto round = pendingSamples.begin() + static_cast<std::ptrdiff_t>(done);
+        if (std::any_of(round, round + count, [](const SampleSegment& segment) { return segment.KeptCell(); })) {
+            recordBarrier(commands, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            CountBarriers(CommandClass::Copy);
+        }
         for (std::uint32_t i = 0; i < count; ++i) {
             const auto& segment = pendingSamples[done + i];
             copySegment(commands, segment, i);
@@ -3512,6 +3589,7 @@ bool Recorder::DumpSamples(VkDeviceAddress target, std::uint64_t address, std::u
     if (segmentMode()) {
         ensureOpen();
         settleShaderSamples();
+        open->keptCellLive = false;
         if (address != 0 && LabelRunsPerBatch() && pendingSamples.size() < SegmentFoldCapacity && open->queuedDumps < DumpFoldCapacity) {
             if (open->segmentActive) endSegment(*open);
             if (TracingShaderSamples()) {

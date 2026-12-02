@@ -196,15 +196,17 @@ Passes Recorded(AgcDriver::VulkanDevice& device, std::span<const Pass> passes, c
     return {after.passesBegun - before.passesBegun, after.passesContinued - before.passesContinued};
 }
 
-std::string Counted(AgcDriver::VulkanDevice& device, const Pass& pass) {
+std::pair<std::string, std::uint64_t> Counted(AgcDriver::VulkanDevice& device, const Pass& pass) {
     Stores.fill(0);
     const auto built = Build(device, pass, true);
     device.WaitIdle();
-    const auto context = device.graphicsContext();
+    auto context = device.graphicsContext();
     const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     AgcDriver::Graphics::Recorder recorder(context);
     recorder.Activate();
+    context.recorder = &recorder;
     recorder.CountSamples();
+    const auto before = recorder.SamplesTotal();
     std::string refusal;
     try {
         AgcDriver::Graphics::Draw(context, built->state, built->draw, built->Shaders());
@@ -213,7 +215,7 @@ std::string Counted(AgcDriver::VulkanDevice& device, const Pass& pass) {
     }
     recorder.Submit();
     recorder.Sync();
-    return refusal;
+    return {refusal, recorder.SamplesTotal() - before};
 }
 
 bool Covered(std::uint8_t quadPixelMask, std::uint32_t x, std::uint32_t y) {
@@ -399,12 +401,16 @@ int main() {
         counting.depthTest = true;
         counting.depthCompare = VK_COMPARE_OP_LESS;
         counting.stencil = always;
-        const auto counted = Counted(*device, counting);
-        Require(counted.find("while occlusion queries count samples") != std::string::npos, "the storing early-Z program under a quad mask drew while occlusion queries count samples" + (counted.empty() ? std::string() : ": " + counted));
+        std::uint64_t passingPixels = 0;
+        for (std::uint32_t pixel = 0; pixel < Width * Height; ++pixel) passingPixels += Covered(0x9, pixel % Width, pixel / Width) && region[pixel] ? 1u : 0u;
+        const auto [refusal, counted] = Counted(*device, counting);
+        Require(refusal.empty(), "the storing early-Z program under a quad mask was refused while occlusion queries count samples: " + refusal);
+        CheckStores([&](std::uint32_t x, std::uint32_t y) { return Covered(0x9, x, y) && inside(x, y); }, "the storing early-Z program under quad pixel mask 9 while occlusion queries count samples");
         counting.shaderControl = 0u;
-        const auto lateCounted = Counted(*device, counting);
-        Require(lateCounted.empty(), "the storing late-Z program under a quad mask was refused while occlusion queries count samples: " + lateCounted);
+        const auto [lateRefusal, lateCounted] = Counted(*device, counting);
+        Require(lateRefusal.empty(), "the storing late-Z program under a quad mask was refused while occlusion queries count samples: " + lateRefusal);
         CheckStores([](std::uint32_t x, std::uint32_t y) { return Covered(0x9, x, y); }, "the storing late-Z program under quad pixel mask 9 while occlusion queries count samples");
+        Require(counted == passingPixels && lateCounted == passingPixels, "the storing program under quad pixel mask 9 counted " + std::to_string(counted) + " samples with early tests and " + std::to_string(lateCounted) + " with late ones, while " + std::to_string(passingPixels) + " kept pixels pass its LESS test");
         std::puts("quad sample mask early store tests passed");
         return 0;
     } catch (const std::exception& error) {

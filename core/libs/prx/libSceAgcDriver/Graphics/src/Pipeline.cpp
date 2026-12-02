@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/KeptPixelCounter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
@@ -748,6 +749,7 @@ bool libraryKeys(PipelineLibraryKeys& keys, const Context& context, const State&
     using Stage = ShaderRecompiler::ShaderStage;
     if (!context.graphicsPipelineLibrary || context.pipelineExecutableInfo || (state.stages.tessellation && !context.tessellationPipelineCache) || state.depthBiasPerFace || state.rectList || BarycentricPatches(state, shaders) || SplitsAlternateAlpha(state) || std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; }) || UsesMeshWindow(shaders) || AvoidsInterlockEpilog(context, shaders)) return false;
     keys = {};
+    if (KeptPixelPatchFor(context, state, shaders).counted) return false;
     for (const auto& shader : shaders) {
         const auto identity = shader.program->Identity();
         if (shader.stage == Stage::Geometry || identity.Empty()) return false;
@@ -927,10 +929,18 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         const bool quantizeDepth16 = QuantizesDepth16(context, state);
         const bool maskAfterEarlyTests = SampleMaskAfterEarlyTests(context, state, shaders);
         Require(!quantizeDepth16 || !maskAfterEarlyTests, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is not implemented on a 16-bit depth target with stencil that the device stores in another depth format");
+        keptPixels = KeptPixelPatchFor(context, state, shaders);
+        Require(!keptPixels.counted || !keptPixels.coverage || !(PartialSampleMask(state) && UniformSampleMask(state) && !SampleMaskInShader(state, sampleOrder, context.staticSampleMaskStopsShading)), "a pixel program that counts its post-depth coverage cannot run under a pipeline sample mask, which post-depth coverage moves after the depth test");
+        const auto countedModule = [&](const ShaderRecompiler::RecompileResult& shader) {
+            auto words = WithKeptPixelCounter(shader.spirv.Words(), keptPixels);
+            const auto problem = KeptPixelModuleProblem(words, keptPixels);
+            Require(problem.empty(), "the pixel program's kept-pixel count made an invalid module: " + problem);
+            return words;
+        };
         for (std::uint32_t i = 0; i < shaders.size(); ++i) {
             const auto& shader = *shaders[i].program;
             const bool fragment = shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment;
-            const auto patched = (barycentricPatches || state.rectList) && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? DemoteVertexLayerOutput(shader.spirv.Words()) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i]) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(shader.spirv.Words()) : std::vector<std::uint32_t>{};
+            const auto patched = (barycentricPatches || state.rectList) && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? DemoteVertexLayerOutput(shader.spirv.Words()) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i]) : keptPixels.counted && fragment ? countedModule(shader) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(shader.spirv.Words()) : std::vector<std::uint32_t>{};
             const auto words = patched.empty() ? shader.spirv.Words() : std::span<const std::uint32_t>(patched);
             _modules[i] = CreateShaderModule(context, words.data(), words.size() * sizeof(std::uint32_t), "vkCreateShaderModule graphics");
             const auto stage = VulkanStage(shaders[i].stage);
@@ -954,12 +964,21 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         const bool pixelLds = std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; });
         const bool meshWindow = UsesMeshWindow(shaders);
         const auto pixelLdsLayouts = pixelLds || meshWindow ? PixelFunctionLdsSetLayouts(context) : PixelFunctionLdsLayouts{};
-        const std::array<VkDescriptorSetLayout, 4> setLayouts{resources.main, (pixelLds || meshWindow) && !resources.split ? pixelLdsLayouts.empty : resources.fragment, pixelLds ? pixelLdsLayouts.buffer : pixelLdsLayouts.empty, meshWindow ? MeshWindowSetLayout(context) : VK_NULL_HANDLE};
+        std::array<VkDescriptorSetLayout, KeptPixelDescriptorSet + 1u> setLayouts{resources.main, (pixelLds || meshWindow) && !resources.split ? pixelLdsLayouts.empty : resources.fragment, pixelLds ? pixelLdsLayouts.buffer : pixelLdsLayouts.empty, meshWindow ? MeshWindowSetLayout(context) : VK_NULL_HANDLE};
         const VkPushConstantRange push{pushStages, 0, PipelinePushSlotBytes};
         const std::array<VkPushConstantRange, 2> slots{{{pushStagesOf(context), 0, PipelinePushSlotBytes}, {VK_SHADER_STAGE_FRAGMENT_BIT, PipelinePushSlotBytes, PipelinePushSlotBytes}}};
         VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         layoutInfo.flags = pixelLds || meshWindow || !resources.split ? 0 : VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
         layoutInfo.setLayoutCount = meshWindow ? 4u : pixelLds ? 3u : resources.split ? 2u : 1u;
+        if (keptPixels.counted) {
+            const auto empty = PixelFunctionLdsSetLayouts(context).empty;
+            for (std::uint32_t set = 0; set < KeptPixelDescriptorSet; ++set) {
+                if (setLayouts[set] == VK_NULL_HANDLE || set >= layoutInfo.setLayoutCount) setLayouts[set] = empty;
+            }
+            setLayouts[KeptPixelDescriptorSet] = KeptPixelSetLayout(context);
+            layoutInfo.flags = 0;
+            layoutInfo.setLayoutCount = KeptPixelDescriptorSet + 1u;
+        }
         layoutInfo.pSetLayouts = setLayouts.data();
         layoutInfo.pushConstantRangeCount = dynamicRendering ? static_cast<std::uint32_t>(slots.size()) : pushStages != 0 ? 1 : 0;
         layoutInfo.pPushConstantRanges = dynamicRendering ? slots.data() : pushStages != 0 ? &push : nullptr;
@@ -1644,6 +1663,12 @@ std::size_t pipelineKey(std::vector<std::byte>& storage, const Context& context,
     }
     append(key, HostSampleMask(state));
     append(key, SampleMaskAfterEarlyTests(context, state, shaders));
+    const auto keptPixels = KeptPixelPatchFor(context, state, shaders);
+    append(key, keptPixels.counted);
+    append(key, keptPixels.keptPixels);
+    append(key, keptPixels.coverage);
+    append(key, keptPixels.perSample);
+    append(key, keptPixels.subgroupSum);
     append(key, context.sampleLocationSampleCounts);
     append(key, context.sampleLocationGridSampleCounts);
     append(key, context.storageImageMultisample);
@@ -2101,6 +2126,7 @@ void ClearCachedPipelines(VkDevice device) {
     ClearPipelineLibraries(device);
     ReleasePixelFunctionLds(device);
     ReleaseMeshWindow(device);
+    ReleaseKeptPixelCounter(device);
 }
 
 }

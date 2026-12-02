@@ -351,6 +351,7 @@ struct Context {
     VkSampleCountFlags sampleLocationGridSampleCounts = 0;
     std::array<VkExtent2D, 4> sampleLocationGridSizes{};
     bool shaderStencilExport = false;
+    bool postDepthCoverage = false;
     PipelineCacheSynchronization* pipelineCacheSynchronization = nullptr;
     bool shaderTerminateInvocation = false;
 

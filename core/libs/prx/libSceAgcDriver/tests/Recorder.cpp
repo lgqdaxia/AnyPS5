@@ -9,6 +9,7 @@
 #include "Triangle_frag_spv.h"
 #include "Triangle_vert_spv.h"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/KeptPixelCounter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
@@ -64,6 +65,9 @@
 #include "WatchedBlock.hpp"
 #include "ShaderDiskCache.hpp"
 #include <SDL_loadso.h>
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+#include <spirv-tools/libspirv.hpp>
+#endif
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -516,6 +520,8 @@ public:
             function<PFN_vkGetPhysicalDeviceFeatures>("vkGetPhysicalDeviceFeatures")(context.physical, &supported);
             enabled.occlusionQueryPrecise = supported.occlusionQueryPrecise;
             context.occlusionQueryPrecise = supported.occlusionQueryPrecise == VK_TRUE;
+            enabled.fragmentStoresAndAtomics = supported.fragmentStoresAndAtomics;
+            fragmentStores = supported.fragmentStoresAndAtomics == VK_TRUE;
             enabled.sampleRateShading = supported.sampleRateShading;
             context.sampleRateShading = supported.sampleRateShading == VK_TRUE;
             enabled.shaderStorageImageReadWithoutFormat = supported.shaderStorageImageReadWithoutFormat;
@@ -679,6 +685,7 @@ public:
     ~Device() { release(); }
     bool NullDescriptors() const { return nullDescriptors; }
     bool PushDescriptors() const { return pushDescriptors; }
+    bool FragmentStores() const { return fragmentStores; }
     void UsePushDescriptors() { context.pushDescriptors = pushDescriptors; }
     const Context& GetContext() const { return context; }
     bool Graphics() const { return graphics; }
@@ -742,6 +749,7 @@ private:
     bool nullDescriptors = false;
     bool memoryBudget = false;
     bool pushDescriptors = false;
+    bool fragmentStores = false;
 };
 
 using Kind = Recorder::ReadKind;
@@ -14222,6 +14230,37 @@ public:
             if (context.graphicsPipelineLibrary) pipelineInfo.pNext = &renderingFormats;
             else pipelineInfo.renderPass = renderPass;
             Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline), "vkCreateGraphicsPipelines cover");
+            if (context.pushDescriptors && context.limits.maxBoundDescriptorSets > KeptPixelDescriptorSet) {
+                VkDescriptorSetLayoutCreateInfo emptyInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+                Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &emptyInfo, nullptr, &emptySet), "vkCreateDescriptorSetLayout cover");
+                std::array<VkDescriptorSetLayout, KeptPixelDescriptorSet + 1u> sets{};
+                sets.fill(emptySet);
+                sets[KeptPixelDescriptorSet] = KeptPixelSetLayout(context);
+                VkPipelineLayoutCreateInfo countedLayoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+                countedLayoutInfo.setLayoutCount = static_cast<std::uint32_t>(sets.size());
+                countedLayoutInfo.pSetLayouts = sets.data();
+                Check(context.Function<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(context.device, &countedLayoutInfo, nullptr, &countedLayout), "vkCreatePipelineLayout counted cover");
+                std::vector<std::uint32_t> words(COVER_FRAG_SPV, COVER_FRAG_SPV + sizeof(COVER_FRAG_SPV) / sizeof(std::uint32_t));
+                const auto operations = static_cast<VkSubgroupFeatureFlags>(VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT);
+                KeptPixelPatch patch;
+                patch.counted = true;
+                patch.subgroupSum = (context.subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0 && (context.subgroup.supportedOperations & operations) == operations;
+                const auto counted = WithKeptPixelCounter(words, patch);
+                const auto problem = KeptPixelModuleProblem(counted, patch);
+                Require(problem.empty(), "the counted cover module is malformed: " + problem);
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+                std::string diagnostics;
+                spvtools::SpirvTools validator(counted[1] >= 0x00010400u ? SPV_ENV_VULKAN_1_1_SPIRV_1_4 : SPV_ENV_VULKAN_1_1);
+                validator.SetMessageConsumer([&](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
+                    if (message != nullptr) diagnostics += std::string(message) + '\n';
+                });
+                Require(validator.Validate(counted.data(), counted.size()), "the counted cover module is invalid SPIR-V:\n" + diagnostics);
+#endif
+                countedFragment = module(counted.data(), counted.size() * sizeof(std::uint32_t));
+                stages[1].module = countedFragment;
+                pipelineInfo.layout = countedLayout;
+                Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &countedPipeline), "vkCreateGraphicsPipelines counted cover");
+            }
         } catch (...) {
             release();
             throw;
@@ -14244,6 +14283,38 @@ public:
         context.Function<PFN_vkCmdDraw>("vkCmdDraw")(commands, 3, 1, 0, 0);
         recorder.LeaveRenderPassOpen(PassKey, Recorder::NoTiming, false, PassAccess{});
         return continued;
+    }
+
+    bool Counts() const { return countedPipeline != VK_NULL_HANDLE; }
+
+    bool DrawCounted(Recorder& recorder, std::optional<KeptPixelCell> own = std::nullopt) const {
+        const auto start = recorder.StartDrawPass(PassKey, false, false, PassAccess{});
+        const bool continued = start.continued;
+        const auto commands = start.commands;
+        if (!continued) {
+            recorder.PrepareSampleSlot();
+            begin(commands);
+        }
+        recorder.GraphicsState().BindPipeline(context, countedPipeline, 0);
+        PushKeptPixelCell(context, commands, countedLayout, own.has_value() ? *own : recorder.CellForCountedDraw(commands));
+        Require(!recorder.SegmentActive(), "an occlusion segment is open across a draw that counts its samples itself");
+        context.Function<PFN_vkCmdDraw>("vkCmdDraw")(commands, 3, 1, 0, 0);
+        recorder.LeaveRenderPassOpen(PassKey, Recorder::NoTiming, false, PassAccess{});
+        return continued;
+    }
+
+    bool DrawUncounted(Recorder& recorder) const {
+        const auto start = recorder.StartDrawPass(PassKey, false, false, PassAccess{});
+        const auto commands = start.commands;
+        if (!start.continued) {
+            recorder.PrepareSampleSlot();
+            begin(commands);
+        }
+        recorder.GraphicsState().BindPipeline(context, pipeline, 0);
+        const bool keptOut = recorder.NoteUncountedDraw(commands);
+        context.Function<PFN_vkCmdDraw>("vkCmdDraw")(commands, 3, 1, 0, 0);
+        recorder.LeaveRenderPassOpen(PassKey, Recorder::NoTiming, false, PassAccess{});
+        return keptOut;
     }
 
     auto DrawSecondary(Recorder& recorder) const {
@@ -14300,6 +14371,14 @@ private:
     void release() noexcept {
         const auto device = context.device;
         if (pipeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(device, pipeline, nullptr);
+        if (countedPipeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(device, countedPipeline, nullptr);
+        if (countedFragment != VK_NULL_HANDLE) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(device, countedFragment, nullptr);
+        if (countedLayout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(device, countedLayout, nullptr);
+        if (emptySet != VK_NULL_HANDLE) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(device, emptySet, nullptr);
+        countedPipeline = VK_NULL_HANDLE;
+        countedFragment = VK_NULL_HANDLE;
+        countedLayout = VK_NULL_HANDLE;
+        emptySet = VK_NULL_HANDLE;
         if (vertex != VK_NULL_HANDLE) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(device, vertex, nullptr);
         if (fragment != VK_NULL_HANDLE) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(device, fragment, nullptr);
         if (layout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(device, layout, nullptr);
@@ -14320,6 +14399,10 @@ private:
     VkShaderModule vertex = VK_NULL_HANDLE;
     VkShaderModule fragment = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    VkDescriptorSetLayout emptySet = VK_NULL_HANDLE;
+    VkPipelineLayout countedLayout = VK_NULL_HANDLE;
+    VkShaderModule countedFragment = VK_NULL_HANDLE;
+    VkPipeline countedPipeline = VK_NULL_HANDLE;
 };
 
 void inPassSampleDumpTests(Recorder& recorder, const Context& context, const CoverPass& cover, std::uint64_t* words, std::uint64_t address, VkDeviceAddress target) {
@@ -14822,6 +14905,213 @@ void discardedSampleTests(const Device& device) {
     Require(Recorder::SampleDumpCounts().capacityFolds == capacityFolds + 1, "a discarded batch at the fold capacity did not fold");
     restoredTotal("a discarded batch that folded earlier samples at capacity", beforeCapacity, shortOfCapacity);
     std::cout << "Recorder discarded sample tests passed\n";
+}
+
+void keptPixelCellRuns(const Device& device);
+
+void keptPixelCellTests(const Device& device) {
+    if (!device.Graphics() || !device.GetContext().bufferDeviceAddress || !device.FragmentStores()) {
+        std::cout << "the test queue has no graphics, buffer device addresses or fragment stores: kept-pixel cells not tested\n";
+        return;
+    }
+    keptPixelCellRuns(device);
+    ReleaseKeptPixelCounter(device.GetContext().device);
+}
+
+void keptPixelCellRuns(const Device& device) {
+    auto context = device.GetContext();
+    context.pushDescriptors = device.PushDescriptors();
+    CoverPass cover(context);
+    if (!cover.Counts()) {
+        std::cout << "the device lacks push descriptors or five descriptor sets: kept-pixel cells not tested\n";
+        return;
+    }
+    Recorder recorder(context);
+    recorder.CountSamples();
+    if (!recorder.QueuesSampleDumps()) {
+        std::cout << "occlusion dumps are not queued: kept-pixel cells not tested\n";
+        return;
+    }
+    constexpr std::size_t dumps = 170;
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    auto dump = std::make_shared<Buffer>(context, 256 * dumps, usage);
+    std::memset(dump->Bytes().data(), 0, dump->Bytes().size());
+    const auto dumped = [&](std::size_t slot) {
+        std::uint64_t word = 0;
+        std::memcpy(&word, dump->Bytes().data() + 256 * slot, sizeof(word));
+        Require((word & SampleReady) != 0, "an occlusion dump of kept-pixel cells lost its ready bit");
+        return word & ~SampleReady;
+    };
+    constexpr std::uint64_t fakeAddress = 0x7f0000000000ull;
+    const auto queued = [&](std::size_t slot) { Require(recorder.DumpSamples(dump->DeviceAddress() + 256 * slot, fakeAddress + 256 * slot), "a dump after kept-pixel cells was not made on the GPU"); };
+    const auto atOnce = [&](std::size_t slot) { Require(recorder.DumpSamples(dump->DeviceAddress() + 256 * slot, 0), "a dump after kept-pixel cells was not made on the GPU"); };
+    const bool precise = context.occlusionQueryPrecise;
+    constexpr auto samples = CoverPass::Samples;
+    recorder.Sync();
+    auto base = recorder.SamplesTotal();
+    Require(!cover.Draw(recorder), "the first draw of the kept-pixel tests continued a pass");
+    Require(cover.DrawCounted(recorder), "a counted draw did not continue the pass of the draw before it");
+    Require(cover.Draw(recorder), "a draw after a counted draw did not continue its pass");
+    recorder.Submit();
+    recorder.Sync();
+    auto total = recorder.SamplesTotal() - base;
+    if (precise) Require(total == 3 * samples, "a counted draw between two queried draws of one pass added " + std::to_string(total) + " samples in all, not " + std::to_string(3 * samples) + ": the occlusion query also counted it");
+    base = recorder.SamplesTotal();
+    const auto cellsBefore = Recorder::SampleDumpCounts().keptPixelCells;
+    cover.DrawCounted(recorder);
+    queued(0);
+    Require(cover.DrawCounted(recorder), "a dump ended the pass of a counted draw");
+    queued(1);
+    Require(cover.DrawCounted(recorder), "the second dump ended the pass of a counted draw");
+    Require(cover.DrawCounted(recorder), "two counted draws without a dump between did not share a pass");
+    queued(2);
+    recorder.Submit();
+    recorder.Sync();
+    Require(dumped(0) == base + samples && dumped(1) == base + 2 * samples && dumped(2) == base + 4 * samples, "dumps between counted draws read " + std::to_string(dumped(0) - base) + ", " + std::to_string(dumped(1) - base) + " and " + std::to_string(dumped(2) - base) + " samples, not " + std::to_string(samples) + ", " + std::to_string(2 * samples) + " and " + std::to_string(4 * samples) + ": a cell outlived its dump");
+    Require(Recorder::SampleDumpCounts().keptPixelCells == cellsBefore + 3, "four counted draws around two dumps made " + std::to_string(Recorder::SampleDumpCounts().keptPixelCells - cellsBefore) + " cells, not 3");
+    base = recorder.SamplesTotal();
+    cover.DrawCounted(recorder);
+    recorder.Submit();
+    recorder.Sync();
+    Require(recorder.SamplesTotal() == base + samples, "the sample total read without a dump missed a pending kept-pixel cell");
+    base = recorder.SamplesTotal();
+    Require(!cover.Draw(recorder), "a queried draw after a submit continued a pass");
+    for (int i = 0; i < 3; ++i) {
+        cover.DrawCounted(recorder);
+        cover.Draw(recorder);
+        queued(3 + static_cast<std::size_t>(i));
+    }
+    cover.Draw(recorder);
+    cover.DrawCounted(recorder);
+    queued(6);
+    recorder.Submit();
+    recorder.Sync();
+    for (std::size_t i = 0; i < 3; ++i) {
+        if (precise) Require(dumped(3 + i) == base + (2 * i + 3) * samples, "a dump after alternating queried and counted draws read " + std::to_string(dumped(3 + i) - base) + " samples, not " + std::to_string((2 * i + 3) * samples));
+    }
+    if (precise) Require(dumped(6) == base + 9 * samples && recorder.SamplesTotal() == base + 9 * samples, "the cells beside query segments of one pass were not summed one each");
+    base = recorder.SamplesTotal();
+    const auto foldsBefore = Recorder::SampleDumpCounts().capacityFolds;
+    constexpr std::size_t batches = 140;
+    for (std::size_t i = 0; i < batches; ++i) {
+        cover.DrawCounted(recorder);
+        recorder.Submit();
+    }
+    Require(Recorder::SampleDumpCounts().capacityFolds > foldsBefore, "pending kept-pixel cells were never folded at capacity");
+    atOnce(7);
+    recorder.Submit();
+    recorder.Sync();
+    Require(dumped(7) == base + batches * samples && recorder.SamplesTotal() == base + batches * samples, "cells folded at capacity and at once read " + std::to_string(dumped(7) - base) + " samples, not " + std::to_string(batches * samples));
+    base = recorder.SamplesTotal();
+    const auto blocksBefore = Recorder::SampleDumpCounts().keptPixelCells;
+    for (std::size_t i = 0; i < 160; ++i) {
+        cover.DrawCounted(recorder);
+        cover.DrawCounted(recorder);
+        queued(8 + i);
+    }
+    recorder.Submit();
+    recorder.Sync();
+    Require(Recorder::SampleDumpCounts().keptPixelCells == blocksBefore + 160, "160 dumps after two counted draws each did not make 160 cells");
+    for (std::size_t i = 0; i < 160; ++i) Require(dumped(8 + i) == base + 2 * (i + 1) * samples, "dump " + std::to_string(i) + " past one block of kept-pixel cells read " + std::to_string(dumped(8 + i) - base) + " samples, not " + std::to_string(2 * (i + 1) * samples));
+    auto own = std::make_shared<Buffer>(context, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    const auto seed = [&](std::uint32_t low, std::uint32_t high, std::uint32_t armed) {
+        const std::array<std::uint32_t, 4> words{low, high, armed, 0u};
+        std::memcpy(own->Bytes().data(), words.data(), sizeof(words));
+    };
+    const auto ownWords = [&] {
+        std::array<std::uint32_t, 4> words{};
+        std::memcpy(words.data(), own->Bytes().data(), sizeof(words));
+        return words;
+    };
+    seed(0xfffffff0u, 0u, 1u);
+    base = recorder.SamplesTotal();
+    cover.DrawCounted(recorder, KeptPixelCell{own->Handle(), 0});
+    recorder.Submit();
+    recorder.Sync();
+    auto words = ownWords();
+    Require(words[0] == 0xfffffff0u + static_cast<std::uint32_t>(samples) && words[1] == 1u, "a count past 2^32 left the cell at " + std::to_string(words[1]) + ":" + std::to_string(words[0]) + ", not 1:" + std::to_string(0xfffffff0u + static_cast<std::uint32_t>(samples)));
+    Require(recorder.SamplesTotal() == base, "a draw into a cell of its own moved the sample total");
+    seed(7u, 0u, 0u);
+    cover.DrawCounted(recorder, KeptPixelCell{own->Handle(), 0});
+    recorder.Submit();
+    recorder.Sync();
+    words = ownWords();
+    Require(words[0] == 7u && words[1] == 0u, "a counting program added to a cell whose armed word is clear");
+    const auto failedSubmit = [&] {
+        Recorder::FailNextSubmitsForTest(1);
+        bool failed = false;
+        try {
+            recorder.Submit();
+        } catch (const std::runtime_error& error) {
+            failed = std::string(error.what()) == "vkQueueSubmit recorder: injected failure";
+        }
+        Recorder::FailNextSubmitsForTest(0);
+        Require(failed, "a batch with a kept-pixel cell was submitted past an injected failure");
+    };
+    base = recorder.SamplesTotal();
+    cover.DrawCounted(recorder);
+    recorder.Submit();
+    recorder.Sync();
+    cover.DrawCounted(recorder);
+    atOnce(0);
+    failedSubmit();
+    std::uint64_t restored = 0;
+    completesWithin(std::chrono::seconds(20), "the sample total after a discarded batch with kept-pixel cells", [&] { restored = recorder.SamplesTotal(); });
+    Require(restored == base + samples, "a discarded batch that folded an earlier batch's kept-pixel cell left the total " + std::to_string(restored - base) + " samples on, not " + std::to_string(samples));
+    auto batchContext = context;
+    batchContext.bufferDeviceAddress = false;
+    Recorder batch(batchContext);
+    batch.CountSamples();
+    Require(!batch.CellsAvailable(), "a recorder that counts samples with one query per batch offers kept-pixel cells");
+    std::string refusal;
+    try {
+        static_cast<void>(batch.CellForCountedDraw(VK_NULL_HANDLE));
+    } catch (const std::exception& error) {
+        refusal = error.what();
+    }
+    Require(refusal.find("one query per batch") != std::string::npos, "a recorder that counts samples with one query per batch gave a kept-pixel cell (" + refusal + ")");
+    std::cout << "Recorder kept-pixel cell tests passed\n";
+}
+
+void uncountedDrawTests(const Device& device) {
+    if (!device.Graphics() || !device.GetContext().bufferDeviceAddress) {
+        std::cout << "the test queue has no graphics or buffer device addresses: uncounted draws not tested\n";
+        return;
+    }
+    auto context = device.GetContext();
+    CoverPass cover(context);
+    Recorder idle(context);
+    Require(cover.DrawUncounted(idle), "a recorder that counts no samples counted a draw kept out of the occlusion count");
+    idle.Submit();
+    idle.Sync();
+    Recorder recorder(context);
+    recorder.CountSamples();
+    if (!recorder.CellsAvailable()) {
+        std::cout << "occlusion samples are not counted in segments: uncounted draws not tested\n";
+        return;
+    }
+    recorder.Sync();
+    const auto base = recorder.SamplesTotal();
+    Require(!cover.Draw(recorder), "the first draw of the uncounted draw tests continued a pass");
+    Require(recorder.SegmentActive(), "a counted draw opened no occlusion segment");
+    Require(cover.DrawUncounted(recorder), "a recorder counting samples in segments did not keep a draw out of the count");
+    Require(!recorder.SegmentActive(), "an occlusion segment stayed open across a draw kept out of the count");
+    Require(cover.Draw(recorder), "a counted draw after an uncounted one did not continue its pass");
+    Require(cover.DrawUncounted(recorder) && cover.DrawUncounted(recorder), "a recorder counting samples in segments did not keep two draws out of the count");
+    recorder.Submit();
+    recorder.Sync();
+    const auto total = recorder.SamplesTotal() - base;
+    Require(total != 0, "the counted draws around uncounted ones were not counted");
+    if (context.occlusionQueryPrecise) Require(total == 2 * CoverPass::Samples, "two counted and three uncounted draws of one pass counted " + std::to_string(total) + " samples, not the " + std::to_string(2 * CoverPass::Samples) + " of the counted ones");
+    auto batchContext = context;
+    batchContext.bufferDeviceAddress = false;
+    Recorder batch(batchContext);
+    batch.CountSamples();
+    cover.Draw(batch);
+    Require(!cover.DrawUncounted(batch), "a recorder counting samples with one query per batch claimed to keep a draw inside its pass out of the count");
+    batch.Submit();
+    batch.Sync();
+    std::cout << "Recorder uncounted draw tests passed\n";
 }
 
 void discardActionTests(const Device& device) {
@@ -20580,6 +20870,8 @@ int main(int argc, char** argv) {
                 return 77;
             }
             sampleDumpTests(device, recorder);
+            keptPixelCellTests(device);
+            uncountedDrawTests(device);
             std::cout << "Occlusion counter dump tests passed\n";
             return 0;
         }
@@ -20861,6 +21153,8 @@ int main(int argc, char** argv) {
         sampleDumpTests(device, recorder);
         discardActionTests(device);
         discardedSampleTests(device);
+        keptPixelCellTests(device);
+        uncountedDrawTests(device);
         copiedDirectOrderingTests(device, recorder);
         copiedWriteBackTests(device, recorder);
         gpu.unlock();

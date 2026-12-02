@@ -32,6 +32,11 @@ namespace AgcDriver::Graphics {
 class Buffer;
 class DeviceBuffer;
 
+struct KeptPixelCell {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+};
+
 class CommandState {
 public:
     enum Slot : std::uint32_t {
@@ -417,11 +422,16 @@ public:
     std::uint64_t SamplesTotal();
     bool DumpSamples(VkDeviceAddress target, std::uint64_t address = 0, std::uint32_t blocks = 0xffffu);
     void NoteSampledDraw(VkCommandBuffer commands);
+    bool NoteUncountedDraw(VkCommandBuffer commands);
     void NoteDrawTraceToken(std::uint64_t token) noexcept;
     void NoteFaultToken(AgcDriver::FaultToken token) noexcept;
     bool QueuesSampleDumps() const;
     void PrepareSampleSlot();
     void EndPassSamples();
+    KeptPixelCell CellForCountedDraw(VkCommandBuffer commands);
+    bool SegmentActive() const { return open != nullptr && open->segmentActive; }
+    bool CellsAvailable() const { return segmentMode(); }
+    static void NoteInexactSampledDraw(const std::string& state);
     void RecordUncounted(const std::function<void(CommandState&)>& record);
     CommandState& GraphicsState();
     struct SampleDumpStatistics {
@@ -431,6 +441,8 @@ public:
         std::uint64_t segments;
         std::uint64_t folds;
         std::uint64_t capacityFolds;
+        std::uint64_t keptPixelCells;
+        std::uint64_t inexactDraws;
     };
     static SampleDumpStatistics SampleDumpCounts();
     struct QueuedWrite {
@@ -793,6 +805,9 @@ private:
         VkQueryPool handle;
         std::uint32_t slot = 0;
         std::uint64_t batch = 0;
+        VkBuffer cellBuffer = VK_NULL_HANDLE;
+        VkDeviceSize cellOffset = 0;
+        const std::byte* cellHost = nullptr;
     };
     static_assert(std::is_nothrow_move_constructible_v<SampleSegment> && std::is_nothrow_move_assignable_v<SampleSegment>);
     struct Batch {
@@ -849,6 +864,10 @@ private:
         std::uint32_t segmentNext = 0;
         std::uint32_t segmentSlot = 0;
         bool segmentActive = false;
+        std::shared_ptr<Buffer> keptCells;
+        std::uint32_t keptCellNext = 0;
+        KeptPixelCell keptCell;
+        bool keptCellLive = false;
         std::uint32_t queuedDumps = 0;
         std::vector<std::uint64_t> timedKeys;
         std::vector<std::uint64_t> timedBytes;
@@ -982,6 +1001,7 @@ private:
     std::vector<SampleSegment> pendingSamples;
     std::uint64_t sampleBatches = 0;
     bool countingSamples = false;
+    int keptCellMemory = 0;
     int meshArgumentState = 0;
     VkPipelineLayout meshArgumentLayout = VK_NULL_HANDLE;
     VkPipeline meshArgumentPipeline = VK_NULL_HANDLE;

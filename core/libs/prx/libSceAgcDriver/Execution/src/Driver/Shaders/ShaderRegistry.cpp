@@ -1593,7 +1593,9 @@ SplitTableCallPart CompileSplitTableCallPart(ShaderMemory& memory, SplitTableCal
         auto invocation = SplitTableCallPartInvocation(parts, part, request);
         try {
             auto capture = memory.Capture(invocation);
-            return {capture, invocation.Materialize(*capture)};
+            auto result = invocation.Materialize(*capture);
+            if (result != nullptr) KeepResultSpirv(*result);
+            return {capture, std::move(result)};
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
             std::lock_guard lock(parts.mutex);
             if (parts.samples[part].first) throw;
@@ -1633,6 +1635,7 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
         }
         try {
             compiled[part].result = invocations[part]->Materialize(*compiled[part].capture);
+            if (compiled[part].result != nullptr) KeepResultSpirv(*compiled[part].result);
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
             sampled[part] = 1;
         } catch (const ShaderRecompiler::LayerRowSamplesRequired&) {

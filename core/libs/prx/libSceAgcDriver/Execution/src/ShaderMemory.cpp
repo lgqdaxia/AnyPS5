@@ -24,6 +24,7 @@
 #include <memory>
 #include <stdexcept>
 #include <vector>
+#include <list>
 #include <mutex>
 #include <unordered_map>
 
@@ -1195,6 +1196,128 @@ DataWordPositionCounts DataWordPositions(std::span<const std::pair<std::uint64_t
         slots.push_back(slot);
     }
     return counts;
+}
+
+
+namespace {
+
+struct KeptModule {
+    ShaderRecompiler::SharedSpirv words;
+    std::uint64_t returned = 0;
+    std::uint64_t bytes = 0;
+};
+
+struct KeptSpirv {
+    std::mutex mutex;
+    // Most recently returned first; `index` finds a module by its words' address, which no other
+    // holder can take over while the module is kept.
+    std::list<KeptModule> order;
+    std::unordered_map<const std::uint32_t*, std::list<KeptModule>::iterator> index;
+    std::uint64_t budget = 0;
+    std::uint64_t staleReturns = 65536;
+    std::uint64_t bytes = 0;
+    std::uint64_t clock = 0;
+    KeptSpirvCounts interval;
+    KeptSpirvCounts total;
+    std::chrono::steady_clock::time_point nextReport = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+};
+
+KeptSpirv& keptSpirv() {
+    static auto* kept = [] {
+        auto* created = new KeptSpirv();
+        const char* text = std::getenv("APS5_KEEP_RESULT_SPIRV_MB");
+        std::uint64_t megabytes = 256;
+        if (text != nullptr && *text != '\0') {
+            char* end = nullptr;
+            const auto parsed = std::strtoull(text, &end, 10);
+            if (end != text && *end == '\0') megabytes = std::min<std::uint64_t>(parsed, std::numeric_limits<std::uint64_t>::max() >> 20u);
+            else std::fprintf(stderr, "[agc] APS5_KEEP_RESULT_SPIRV_MB=%s is not a whole number of MiB: keeping %llu MiB\n", text, static_cast<unsigned long long>(megabytes));
+        }
+        created->budget = megabytes << 20u;
+        return created;
+    }();
+    return *kept;
+}
+
+bool keptSpirvReport() {
+    static const bool report = std::getenv("APS5_PROFILE_POPULATE") != nullptr || std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    return report;
+}
+
+}
+
+void KeepResultSpirv(const ShaderRecompiler::RecompileResult& result) {
+    const auto& spirv = result.spirv;
+    if (spirv.Mapped()) return;
+    const auto words = spirv.Words();
+    if (words.empty()) return;
+    auto& kept = keptSpirv();
+    std::vector<KeptModule> released;
+    std::lock_guard lock(kept.mutex);
+    if (kept.budget == 0) return;
+    const auto now = ++kept.clock;
+    ++kept.interval.returned;
+    ++kept.total.returned;
+    if (const auto found = kept.index.find(words.data()); found != kept.index.end()) {
+        found->second->returned = now;
+        kept.order.splice(kept.order.begin(), kept.order, found->second);
+    } else {
+        const auto bytes = static_cast<std::uint64_t>(words.size_bytes());
+        bool admit = bytes <= kept.budget;
+        while (admit && kept.bytes + bytes > kept.budget) {
+            auto& oldest = kept.order.back();
+            if (now - oldest.returned <= kept.staleReturns) {
+                admit = false;
+                break;
+            }
+            kept.bytes -= oldest.bytes;
+            kept.index.erase(oldest.words.Words().data());
+            released.push_back(std::move(oldest));
+            kept.order.pop_back();
+            ++kept.interval.evicted;
+            ++kept.total.evicted;
+        }
+        if (admit) {
+            kept.order.push_front({spirv, now, bytes});
+            kept.index.emplace(words.data(), kept.order.begin());
+            kept.bytes += bytes;
+            ++kept.interval.admitted;
+            ++kept.total.admitted;
+        } else {
+            ++kept.interval.refused;
+            ++kept.total.refused;
+        }
+    }
+    if (!keptSpirvReport()) return;
+    const auto clock = std::chrono::steady_clock::now();
+    if (clock < kept.nextReport) return;
+    kept.nextReport = clock + std::chrono::seconds(10);
+    const auto& counts = kept.interval;
+    AgcDriver::ProfilePrint_nid_no_patch("[agc] kept result SPIR-V (10 s): %llu results returned, %llu modules admitted, %llu refused (the budget held only recently returned modules), %llu evicted; %zu modules held, %.1f MiB of a %.1f MiB budget (APS5_KEEP_RESULT_SPIRV_MB)\n", static_cast<unsigned long long>(counts.returned), static_cast<unsigned long long>(counts.admitted), static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(counts.evicted), kept.order.size(), static_cast<double>(kept.bytes) / 1048576.0, static_cast<double>(kept.budget) / 1048576.0);
+    kept.interval = {};
+}
+
+KeptSpirvCounts KeptSpirvTotals() {
+    auto& kept = keptSpirv();
+    std::lock_guard lock(kept.mutex);
+    auto counts = kept.total;
+    counts.modules = kept.order.size();
+    counts.bytes = kept.bytes;
+    counts.budget = kept.budget;
+    return counts;
+}
+
+void SetKeptSpirvBudget(std::uint64_t bytes, std::uint64_t staleReturns) {
+    auto& kept = keptSpirv();
+    std::list<KeptModule> released;
+    std::lock_guard lock(kept.mutex);
+    released.swap(kept.order);
+    kept.index.clear();
+    kept.budget = bytes;
+    kept.staleReturns = staleReturns;
+    kept.bytes = 0;
+    kept.total = {};
+    kept.interval = {};
 }
 
 }

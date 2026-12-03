@@ -452,6 +452,103 @@ void verifySpecializedModuleRelease() {
     require(shared.spirv.data() == again.spirv.data(), "specialized module release: a second result of a live module copied its words");
 }
 
+void verifyKeptResultSpirv() {
+    using namespace ShaderRecompiler;
+    const std::array<std::uint32_t, 1> color{0x3f800000u};
+    const std::vector<std::uint32_t> code{0xbf800003u, 0x7e000200u, 0xf800180fu, 0u, 0xbf810000u};
+    auto pixel = FrontendRequest(code, color);
+    pixel.shader.stage = ShaderStage::Fragment;
+    pixel.context.compute.reset();
+    pixel.context.pixel = ShaderPixelStageInfo{};
+    pixel.context.pixel->wave32 = true;
+    pixel.context.pixel->targetOutputMode[0] = 9u;
+    pixel.context.waveSize = 32u;
+    pixel.useCache = true;
+    AgcDriver::SetKeptSpirvBudget(64u << 20u);
+    SharedSpirv::Weak released;
+    const std::uint32_t* address = nullptr;
+    std::uint64_t specializationId = 0;
+    std::vector<std::uint32_t> words;
+    {
+        const auto first = Recompile(pixel);
+        require(first.specializationId != 0u, "kept result SPIR-V: the pixel fixture was not specialized");
+        AgcDriver::KeepResultSpirv(first);
+        released = first.spirv.Weaken();
+        address = first.spirv.Words().data();
+        specializationId = first.specializationId;
+        words = first.spirv.Copy();
+    }
+    require(!released.Expired(), "kept result SPIR-V: a kept module's words were released with its last result");
+    require(AgcDriver::KeptSpirvTotals().modules == 1u && AgcDriver::KeptSpirvTotals().bytes == words.size() * sizeof(std::uint32_t), "kept result SPIR-V: the kept module was not counted with its bytes");
+    {
+        const auto again = Recompile(pixel);
+        require(again.specializationId == specializationId, "kept result SPIR-V: a module served again from its kept words got another specialization ID");
+        require(again.spirv.Words().data() == address, "kept result SPIR-V: a module whose words were kept was specialized again instead of serving them");
+        require(std::ranges::equal(again.spirv.Words(), words), "kept result SPIR-V: a module served again from its kept words has other words");
+    }
+    AgcDriver::SetKeptSpirvBudget(0u);
+    require(released.Expired(), "kept result SPIR-V: clearing the budget did not release the kept words");
+    {
+        const auto first = Recompile(pixel);
+        AgcDriver::KeepResultSpirv(first);
+        released = first.spirv.Weaken();
+    }
+    require(released.Expired(), "kept result SPIR-V: a budget of 0 kept a module's words");
+    const auto rebuilt = Recompile(pixel);
+    require(rebuilt.specializationId == specializationId && std::ranges::equal(rebuilt.spirv.Words(), words), "kept result SPIR-V: a module specialized again without the keep differs");
+}
+
+void verifyKeptResultSpirvBudget() {
+    using namespace ShaderRecompiler;
+    constexpr std::size_t Words = 4096u;
+    constexpr std::uint64_t Module = Words * sizeof(std::uint32_t);
+    const auto result = [](std::uint32_t seed, std::size_t count) {
+        RecompileResult made;
+        made.spirv = std::vector<std::uint32_t>(count, seed);
+        return made;
+    };
+    AgcDriver::SetKeptSpirvBudget(2u * Module, 4u);
+    std::array<SharedSpirv::Weak, 4> weak;
+    {
+        const auto a = result(1u, Words);
+        const auto b = result(2u, Words);
+        const auto c = result(3u, Words);
+        const auto large = result(4u, 3u * Words);
+        weak = {a.spirv.Weaken(), b.spirv.Weaken(), c.spirv.Weaken(), large.spirv.Weaken()};
+        AgcDriver::KeepResultSpirv(a);
+        AgcDriver::KeepResultSpirv(b);
+        AgcDriver::KeepResultSpirv(c);
+        auto totals = AgcDriver::KeptSpirvTotals();
+        require(totals.admitted == 2u && totals.refused == 1u && totals.evicted == 0u && totals.modules == 2u && totals.bytes == 2u * Module, "kept result SPIR-V budget: a full budget of recently returned modules evicted one for a new module");
+        for (int repeat = 0; repeat < 4; ++repeat) AgcDriver::KeepResultSpirv(b);
+        AgcDriver::KeepResultSpirv(c);
+        totals = AgcDriver::KeptSpirvTotals();
+        require(totals.admitted == 3u && totals.evicted == 1u && totals.modules == 2u && totals.bytes == 2u * Module, "kept result SPIR-V budget: a module not returned within the stale window was not evicted for a new one");
+        AgcDriver::KeepResultSpirv(large);
+        totals = AgcDriver::KeptSpirvTotals();
+        require(totals.refused == 2u && totals.modules == 2u, "kept result SPIR-V budget: a module larger than the budget was kept");
+        const std::array<std::uint32_t, 8> mappedWords{0x07230203u, 0x00010000u, 0u, 1u, 0u, 0u, 0u, 0u};
+        RecompileResult mapped;
+        mapped.spirv = SharedSpirv(std::make_shared<int>(0), std::span<const std::uint32_t>(mappedWords));
+        const auto before = AgcDriver::KeptSpirvTotals().returned;
+        AgcDriver::KeepResultSpirv(mapped);
+        require(AgcDriver::KeptSpirvTotals().returned == before, "kept result SPIR-V budget: mapped words were offered to the budget");
+    }
+    require(weak[0].Expired(), "kept result SPIR-V budget: the evicted module's words outlived their results");
+    require(!weak[1].Expired() && !weak[2].Expired(), "kept result SPIR-V budget: a kept module's words were released with its result");
+    require(weak[3].Expired(), "kept result SPIR-V budget: the refused module's words outlived their result");
+    {
+        const auto d = result(5u, Words);
+        weak[0] = d.spirv.Weaken();
+        for (int repeat = 0; repeat < 8; ++repeat) AgcDriver::KeepResultSpirv(d);
+    }
+    const auto totals = AgcDriver::KeptSpirvTotals();
+    require(!weak[0].Expired() && totals.modules == 2u && totals.evicted == 2u, "kept result SPIR-V budget: a stale module did not make room for a returned one");
+    require(weak[1].Expired() != weak[2].Expired(), "kept result SPIR-V budget: the new module did not replace exactly one stale module");
+    AgcDriver::SetKeptSpirvBudget(0u);
+    require(weak[0].Expired() && weak[1].Expired() && weak[2].Expired(), "kept result SPIR-V budget: clearing the budget kept words");
+}
+
 void verifySpecializedModuleReload() {
     using namespace ShaderRecompiler;
     const auto root = std::filesystem::temp_directory_path() / ("aps5-specialized-reload-" + std::to_string(std::random_device{}()));
@@ -14336,6 +14433,16 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-module-release") {
             verifySpecializedModuleRelease();
             std::cout << "A specialized module is released with its last result, or kept and served again, as APS5_KEEP_SPECIALIZED_MIB says\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--kept-result-spirv") {
+            verifyKeptResultSpirv();
+            std::cout << "The driver keeps the words of the results it receives, so a module whose last result was released serves the same words again\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--kept-result-spirv-budget") {
+            verifyKeptResultSpirvBudget();
+            std::cout << "Kept result SPIR-V stays within its byte budget, refuses new modules while every kept one was returned recently, and evicts the stale ones\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-module-reload") {

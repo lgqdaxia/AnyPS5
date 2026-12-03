@@ -218,6 +218,32 @@ struct VouchedRegions {
     std::uint64_t low = 0;
     std::uint64_t high = 0;
 };
+// Keeps the SPIR-V words of the results the driver receives alive within a byte budget
+// (APS5_KEEP_RESULT_SPIRV_MB, default 256; 0 keeps nothing). A specialized module holds its words
+// weakly, so once the result memo trims the last result holding them, the next miss of that module
+// reads them back from the shader disk cache (APS5_RELOAD_SPECIALIZED) or specializes again:
+// ~2.6 ms per module in a steady scene whose memo trims every result each frame (1,472 read-backs
+// a frame). A kept holder lets that miss find the module's live words instead, the very object the
+// module hashed when it was built, so every result stays the same. Words go least recently
+// returned first, but only words no result returned in the last `staleReturns` returns: a
+// working set larger than the budget keeps the words it admitted instead of cycling them all out
+// (an LRU over a cyclic working set larger than itself never hits). Mapped words (an
+// unspecialized variant's, owned by the disk cache mapping its variant holds) are not kept. The
+// bytes count every kept module, also ones a live result holds too, so they bound the extra memory.
+struct KeptSpirvCounts {
+    std::uint64_t returned = 0;
+    std::uint64_t admitted = 0;
+    std::uint64_t refused = 0;
+    std::uint64_t evicted = 0;
+    std::uint64_t modules = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t budget = 0;
+};
+void KeepResultSpirv(const ShaderRecompiler::RecompileResult& result);
+[[nodiscard]] KeptSpirvCounts KeptSpirvTotals();
+// Tests: replaces the budget and the stale window and drops every kept module.
+void SetKeptSpirvBudget(std::uint64_t bytes, std::uint64_t staleReturns = 65536);
+
 std::size_t VouchSharedRegions(std::span<const SharedWords> shared, std::size_t regions, ShaderMemory::PendingWriteQuery pending, std::vector<VouchedRegions>& vouched, std::span<const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> restampable = {}, bool (*restamp)(const ShaderRecompiler::SrtGuestWords&, ShaderMemory::PendingWriteQuery) = nullptr);
 
 }

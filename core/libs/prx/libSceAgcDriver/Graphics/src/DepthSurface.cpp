@@ -119,6 +119,7 @@ void ensureDeviceBuffer(std::shared_ptr<DeviceBuffer>& buffer, const Context& co
 std::atomic<bool> depthTransferPasses{std::getenv("APS5_NO_DEPTH_TRANSFER_PASS") == nullptr};
 std::atomic<std::uint64_t> depthTransferPassCount{0};
 std::atomic<std::uint64_t> armedHtileClears{0};
+std::atomic<std::size_t> registeredHtileFills{0};
 std::atomic<std::uint64_t> discardedHtileClears{0};
 
 bool depthToStoragePass(const Context& context, VkFormat depthFormat, VkFormat colorFormat) {
@@ -3463,6 +3464,10 @@ std::map<std::uint64_t, std::size_t>& clearedHtiles() {
     return *cleared;
 }
 
+void publishRegisteredHtileFills() {
+    registeredHtileFills.store(clearedHtiles().size(), std::memory_order_release);
+}
+
 std::map<std::uint64_t, std::size_t>::iterator findClearedHtile(const DepthTarget& target) {
     auto& cleared = clearedHtiles();
     if (target.htileAddress == 0) return cleared.end();
@@ -3473,6 +3478,7 @@ bool takeClearedHtile(const DepthTarget& target) {
     const auto found = findClearedHtile(target);
     if (found == clearedHtiles().end()) return false;
     clearedHtiles().erase(found);
+    publishRegisteredHtileFills();
     return true;
 }
 
@@ -4443,6 +4449,7 @@ RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_
     std::lock_guard lock(surfacesMutex());
     forgetHtileReads(address, bytes);
     std::erase_if(clearedHtiles(), [&](const auto& cleared) { return cleared.first < end && address < cleared.first + cleared.second; });
+    publishRegisteredHtileFills();
     for (const auto& surface : surfaces()) {
         if (surface->retired || !surfaceFootprintOverlaps(*surface, address, end)) continue;
         surface->active->store(false, std::memory_order_release);
@@ -5179,8 +5186,42 @@ bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
         surface->NoteHtileClear(VK_IMAGE_ASPECT_DEPTH_BIT);
         existing = true;
     }
-    if (!existing) clearedHtiles()[htileAddress] = bytes;
+    if (!existing) {
+        clearedHtiles()[htileAddress] = bytes;
+        publishRegisteredHtileFills();
+    }
     return completionCandidate;
+}
+
+HtileSample SampledHtileClear(const GuestTextureResource& resource) {
+    const auto depthFormat = ResolveTextureFormat(resource.format);
+    if (resource.dccAddress == 0u || (depthFormat != VK_FORMAT_R32_SFLOAT && depthFormat != VK_FORMAT_R16_UNORM)) return HtileSample::Unknown;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes({resource.width, resource.height}));
+    if (registeredHtileFills.load(std::memory_order_acquire) == 0u) return HtileSample::Unknown;
+    const auto covered = [&] {
+        std::lock_guard lock(surfacesMutex());
+        const auto& cleared = clearedHtiles();
+        return std::any_of(cleared.begin(), cleared.end(), [&](const auto& entry) { return HtileFillCovers(resource.dccAddress, {resource.width, resource.height}, entry.first, entry.second); });
+    };
+    if (!covered()) return HtileSample::Unknown;
+    if (resource.dimension == TextureDimension::kCube || resource.dimension == TextureDimension::k3D || resource.baseArray != 0u || resource.samples != 1u || ((resource.dimension == TextureDimension::k2DArray || resource.dimension == TextureDimension::k1DArray) && resource.depthOrLastArray > resource.baseArray)) return HtileSample::Unknown;
+    if (resource.mipCount > 1u || resource.lastLevel > resource.baseLevel) return HtileSample::Unknown;
+    if (AnyShadowedOverlaps(resource.dccAddress, bytes)) {
+        if (!GuestMemory::GpuMutex().HeldByThisThread()) return HtileSample::Stored;
+        PublishShadow(resource.dccAddress, bytes, PublishScope::Whole, PublishReason::Keys);
+    }
+    if (GuestMemory::GpuMutex().HeldByThisThread()) {
+        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(resource.dccAddress, bytes)) recorder->SyncThrough(resource.dccAddress, bytes);
+    }
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(resource.dccAddress), bytes)) return HtileSample::Stored;
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) return HtileSample::Stored;
+    const std::span words(reinterpret_cast<const std::uint32_t*>(resource.dccAddress), bytes / sizeof(std::uint32_t));
+    const auto proves = [&](float depth) { return std::ranges::any_of(std::array{true, false}, [&](bool depthOnly) { return std::ranges::all_of(words, [&](std::uint32_t word) { return htileProvesClear(word, depthOnly, depth); }); }); };
+    const bool zero = proves(0.0f);
+    const bool one = !zero && proves(1.0f);
+    if (!zero && !one) return HtileSample::Stored;
+    if (!covered()) return HtileSample::Unknown;
+    return zero ? HtileSample::ClearZero : HtileSample::ClearOne;
 }
 
 void ArmHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes) {

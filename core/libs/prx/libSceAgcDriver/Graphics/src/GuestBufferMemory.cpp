@@ -61,6 +61,7 @@ constexpr unsigned long UDMABUF_CREATE_LIST = 0;
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#include <charconv>
 #include <array>
 #include <vector>
 #include <span>
@@ -3255,7 +3256,190 @@ SnapshotCopies& SnapshotCopyCache() {
     return copies;
 }
 
-std::shared_ptr<Buffer> snapshotCopy(const Context& context, std::uint64_t address, std::span<const std::byte> bytes, VkBufferUsageFlags usage) {
+using TailWord = unsigned long long;
+
+struct TailTraceRange {
+    TailWord begin = 0, end = 0;
+    bool overlaps(TailWord lo, TailWord hi) const { return begin < hi && lo < end; }
+};
+
+const TailTraceRange& tailTraceRange() {
+    static const auto selected = [] {
+        TailTraceRange range;
+        const char* text = std::getenv("APS5_TRACE_BIGBUF");
+        if (!text) return range;
+        const std::string_view value(text);
+        const auto dash = value.find('-');
+        const auto hex = [](std::string_view part, TailWord& out) {
+            if (part.starts_with("0x") || part.starts_with("0X")) part.remove_prefix(2);
+            if (part.empty()) return false;
+            const auto result = std::from_chars(part.data(), part.data() + part.size(), out, 16);
+            return result.ec == std::errc{} && result.ptr == part.data() + part.size();
+        };
+        if (dash == value.npos || !hex(value.substr(0, dash), range.begin) ||
+            !hex(value.substr(dash + 1), range.end) || range.begin >= range.end) return TailTraceRange{};
+        return range;
+    }();
+    return selected;
+}
+
+struct TailTraceImport {
+    TailWord begin = 0, end = 0, epoch = 0;
+    VkBuffer buffer = VK_NULL_HANDLE;
+
+    void capture(const HostImport* entry, TailWord currentEpoch) {
+        begin = entry ? entry->base : 0;
+        end = entry ? entry->base + entry->bytes : 0;
+        buffer = entry ? entry->buffer : VK_NULL_HANDLE;
+        epoch = currentEpoch;
+    }
+
+    bool matches(const TailTraceImport& other) const {
+        return buffer != VK_NULL_HANDLE && epoch == other.epoch && buffer == other.buffer &&
+               begin == other.begin && end == other.end;
+    }
+};
+
+struct TailTracePiece {
+    const char* path = nullptr;
+    const char* phase = "finish";
+    TailTraceImport binding;
+    TailWord offset = 0, guestRead = 0, cpuFill = 0, stageInput = 0, gpuFill = 0, gpuAux = 0;
+    bool measured = true;
+};
+
+struct TailTraceParent {
+    TailWord begin, end;
+    bool hostBacked, writable, sparse;
+    const char* coverage = "unchecked";
+    const char* decision = "unavailable";
+    const char* reason = "no_import_prepass";
+    TailWord cut = 0;
+    TailTraceImport first, last;
+    TailTracePiece head, tail;
+};
+
+struct TailTraceSlot {
+    std::size_t parent = 0;
+    bool tail = false;
+};
+
+struct TailTraceUpload {
+    const GuestBufferMemory* owner;
+    std::vector<TailTraceParent> parents;
+    std::vector<TailTraceSlot> slots;
+    const char* phase = "prepare";
+
+    template<class Region>
+    TailTraceSlot track(const Region& region, const char* reason) {
+        if (!tailTraceRange().overlaps(region.begin, region.end)) return {};
+        auto& parent = parents.emplace_back();
+        parent.begin = region.begin;
+        parent.end = region.end;
+        parent.hostBacked = region.hostBacked;
+        parent.writable = region.writable;
+        parent.sparse = region.sparse;
+        parent.reason = reason;
+        return {parents.size(), false};
+    }
+
+    template<class Regions>
+    void prepare(const Regions& regions) {
+        for (std::size_t i = 0; i < regions.size(); ++i) {
+            auto slot = track(regions[i], "no_import_prepass");
+            if (!slot.parent) continue;
+            if (slots.empty()) slots.resize(regions.size());
+            slots[i] = slot;
+        }
+    }
+
+    template<class Regions>
+    void dissolve(const Regions& base, const Regions& extras) {
+        if (slots.empty() && std::none_of(base.begin(), base.end(), [](const auto& r) {
+            return tailTraceRange().overlaps(r.begin, r.end);
+        })) return;
+        std::vector<TailTraceSlot> merged;
+        merged.reserve(base.size() + extras.size());
+        std::size_t i = 0;
+        const auto extra = [&] { merged.push_back(slots.empty() ? TailTraceSlot{} : slots[i]); ++i; };
+        for (const auto& region : base) {
+            while (i < extras.size() && extras[i].begin < region.begin) extra();
+            merged.push_back(track(region, "space_dissolved"));
+        }
+        while (i < extras.size()) extra();
+        slots.swap(merged);
+    }
+
+    TailTraceParent* parent(std::size_t index) {
+        if (index >= slots.size() || !slots[index].parent) return nullptr;
+        return &parents[slots[index].parent - 1];
+    }
+
+    TailTracePiece* piece(std::size_t index) {
+        auto* p = parent(index);
+        return p ? (slots[index].tail ? &p->tail : &p->head) : nullptr;
+    }
+
+    template<class Regions>
+    void emit(const Regions& regions, bool addressable) const {
+        if (parents.empty()) return;
+        static std::atomic<TailWord> next{0};
+        const auto upload = next.fetch_add(1, std::memory_order_relaxed) + 1;
+        const TailWord frame = HostImportFramesEnded();
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            const auto slot = slots[i];
+            if (!slot.parent) continue;
+            const auto& p = parents[slot.parent - 1];
+            const auto& r = regions[i];
+            if (!slot.tail) std::fprintf(stderr,
+                "[import-tail] decision frame=%llu upload=%llu parent=%zu begin=0x%llx end=0x%llx addressable=%d hostBacked=%d writable=%d sparse=%d "
+                "first=0x%llx-0x%llx last=0x%llx-0x%llx epoch=%llu coverage=%s split=%s reason=%s cut=0x%llx\n",
+                frame, upload, slot.parent, p.begin, p.end, addressable, p.hostBacked, p.writable, p.sparse,
+                p.first.begin, p.first.end, p.last.begin, p.last.end, p.last.epoch, p.coverage, p.decision, p.reason, p.cut);
+            const auto& outcome = slot.tail ? p.tail : p.head;
+            const char* path = outcome.path ? outcome.path : r.mirror ? "bound_mirror" :
+                               r.direct ? "bound_direct" : r.buffer ? "prebound_buffer" : "unresolved";
+            const auto& binding = outcome.binding;
+            const bool first = binding.matches(p.first), last = binding.matches(p.last);
+            const char* match = binding.buffer == VK_NULL_HANDLE ? "none" : binding.epoch != p.last.epoch ? "unknown_epoch" :
+                                first && last ? "both" : last ? "last" : first ? "first" : "other";
+            std::fprintf(stderr,
+                "[import-tail] outcome frame=%llu upload=%llu parent=%zu begin=0x%llx end=0x%llx role=%s lo=0x%llx hi=0x%llx "
+                "phase=%s path=%s bound=0x%llx-0x%llx match=%s offset=0x%llx measured=%d guest_read=%llu cpu_fill=%llu stage_input=%llu gpu_fill=%llu gpu_aux=%llu\n",
+                frame, upload, slot.parent, p.begin, p.end, slot.tail ? "suffix" : r.end != p.end ? "prefix" : "whole",
+                static_cast<TailWord>(r.begin), static_cast<TailWord>(r.end), outcome.phase, path, binding.begin, binding.end,
+                match, outcome.offset, outcome.measured && outcome.path != nullptr, outcome.guestRead, outcome.cpuFill, outcome.stageInput, outcome.gpuFill, outcome.gpuAux);
+        }
+    }
+};
+
+struct TailTraceStore {
+    std::mutex mutex;
+    std::map<const GuestBufferMemory*, std::unique_ptr<TailTraceUpload>> pending;
+};
+
+TailTraceStore& tailTraceStore() {
+    static TailTraceStore store;
+    return store;
+}
+
+std::unique_ptr<TailTraceUpload> takeTailTrace(const GuestBufferMemory* owner) {
+    if (!tailTraceRange().end) return {};
+    auto& store = tailTraceStore();
+    std::lock_guard lock(store.mutex);
+    auto pending = store.pending.extract(owner);
+    return pending.empty() ? nullptr : std::move(pending.mapped());
+}
+
+thread_local TailTraceUpload* activeTailTrace = nullptr;
+
+struct TailTraceScope {
+    TailTraceUpload* previous;
+    explicit TailTraceScope(TailTraceUpload* trace) : previous(std::exchange(activeTailTrace, trace)) {}
+    ~TailTraceScope() { activeTailTrace = previous; }
+};
+
+std::shared_ptr<Buffer> snapshotCopy(const Context& context, std::uint64_t address, std::span<const std::byte> bytes, VkBufferUsageFlags usage, TailTracePiece* trace) {
     auto& copies = SnapshotCopyCache();
     std::lock_guard lock(copies.mutex);
     if (copies.device != context.device) {
@@ -3266,6 +3450,7 @@ std::shared_ptr<Buffer> snapshotCopy(const Context& context, std::uint64_t addre
     if (const auto found = copies.entries.find(key); found != copies.entries.end()) {
         if (std::memcmp(found->second.bytes.data(), bytes.data(), bytes.size()) == 0) {
             copies.recency.splice(copies.recency.end(), copies.recency, found->second.recent);
+            if (trace) trace->path = "snapshot_hit";
             return found->second.buffer;
         }
         copies.recency.erase(found->second.recent);
@@ -3274,6 +3459,10 @@ std::shared_ptr<Buffer> snapshotCopy(const Context& context, std::uint64_t addre
     }
     auto buffer = std::make_shared<Buffer>(context, bytes.size(), usage);
     std::memcpy(buffer->Bytes().data(), bytes.data(), bytes.size());
+    if (trace) {
+        trace->path = "snapshot_fill";
+        trace->cpuFill += bytes.size();
+    }
     if (bytes.size() > SnapshotCopies::Budget) return buffer;
     while (!copies.recency.empty() && (copies.bytes + bytes.size() > SnapshotCopies::Budget || copies.entries.size() >= SnapshotCopies::MaxEntries)) {
         const auto oldest = copies.entries.find(copies.recency.front());
@@ -3397,7 +3586,7 @@ void observeSparseSpans(const UploadCopies::Pieces& pieces, UploadCopies::Spans&
     }
 }
 
-std::shared_ptr<Buffer> refreshSparseUpload(const Context& context, const UploadCopies::Key& key, const UploadCopies::Pieces& pieces, UploadCopies::Spans& spans) {
+std::shared_ptr<Buffer> refreshSparseUpload(const Context& context, const UploadCopies::Key& key, const UploadCopies::Pieces& pieces, UploadCopies::Spans& spans, TailTracePiece* outcome) {
     auto& copies = UploadCopyCache();
     std::shared_ptr<Buffer> buffer;
     bool exclusive = false;
@@ -3454,7 +3643,12 @@ std::shared_ptr<Buffer> refreshSparseUpload(const Context& context, const Upload
             address += count;
         }
     }
-    static const bool trace = std::getenv("APS5_TRACE_BIGBUF") != nullptr;
+    if (outcome) {
+        outcome->path = copied ? "sparse_refresh" : "sparse_hit";
+        outcome->guestRead += copied;
+        outcome->cpuFill += copied;
+    }
+    static const bool trace = std::getenv("APS5_TRACE_BIGBUF") != nullptr && !tailTraceRange().end;
     if (trace) std::fprintf(stderr, "[sparse-refresh] begin=%llx bytes=%zu exclusive=%d tracked=%zu compared=%zu copied=%zu\n", static_cast<unsigned long long>(std::get<0>(key)), std::get<1>(key), exclusive, tracked, compared, copied);
     return buffer;
 }
@@ -6244,6 +6438,7 @@ GuestBufferMemory::BaseOverlap GuestBufferMemory::baseOverlap(std::uint64_t begi
 
 void GuestBufferMemory::dissolveSpace(bool resolve) {
     Require(space != nullptr, "no address space to dissolve");
+    if (prepared && activeTailTrace && activeTailTrace->owner == this) activeTailTrace->dissolve(space->base, regions);
     std::vector<Region> merged;
     merged.reserve(space->base.size() + regions.size());
     if (prepared) {
@@ -6987,6 +7182,7 @@ void ShutdownGuestBufferWorkers() {
 }
 
 GuestBufferMemory::~GuestBufferMemory() {
+    if (prepared && !uploaded && tailTraceRange().end) takeTailTrace(this);
     if (space != nullptr && spaceHeldThrough != 0 && retention != nullptr) {
         retention->device = space->device;
         retention->recorder = spaceHeldBy;
@@ -7169,6 +7365,13 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
         }
     }
     regions = std::move(merged);
+    std::unique_ptr<TailTraceUpload> trace;
+    if (tailTraceRange().end) {
+        trace = std::make_unique<TailTraceUpload>();
+        trace->owner = this;
+        trace->prepare(regions);
+    }
+    TailTraceScope traceScope(trace.get());
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto started = std::chrono::steady_clock::now();
     for (auto& region : regions) {
@@ -7275,6 +7478,11 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
         }
         copyRegion(region, addressable);
     }
+    if (trace && !trace->parents.empty()) {
+        auto& store = tailTraceStore();
+        std::lock_guard lock(store.mutex);
+        store.pending.insert_or_assign(this, std::move(trace));
+    }
 }
 
 void GuestBufferMemory::completeSpaceWrites() const {
@@ -7298,6 +7506,13 @@ void GuestBufferMemory::completeSpaceWrites() const {
 
 void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear) {
     Require(prepared && !uploaded, "guest memory upload was not prepared");
+    auto trace = takeTailTrace(this);
+    if (!trace && tailTraceRange().end && space) {
+        trace = std::make_unique<TailTraceUpload>();
+        trace->owner = this;
+    }
+    if (trace) trace->phase = "finish";
+    TailTraceScope traceScope(trace.get());
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto started = std::chrono::steady_clock::now();
     if (addressable) StoreDepthExpandWrites(context);
@@ -7361,10 +7576,28 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         if (importsStale(context, state)) refreshImports(context, state, importRanges());
         importsRefreshed = true;
         const bool straddleJoins = joinStraddleEnabled();
-        for (const auto& region : regions) {
-            if (!region.pending || region.mirror != nullptr || region.direct != nullptr || sparseHeapCandidate(region)) continue;
-            if (findImport(state, region.begin, region.end) != nullptr || runCovers(importRanges(), region.begin, region.end)) continue;
-            static_cast<void>(importJoined(context, state, region.begin, region.end, importRanges(), straddleJoins && !region.sparse && (region.hostBacked || region.writable)));
+        for (std::size_t index = 0; index < regions.size(); ++index) {
+            const auto& region = regions[index];
+            auto* parent = trace ? trace->parent(index) : nullptr;
+            if (parent) {
+                parent->first.capture(peekImport(state, region.begin, region.begin + 1), state.epoch);
+                parent->last.capture(peekImport(state, region.end - 1, region.end), state.epoch);
+            }
+            if (!region.pending || region.mirror != nullptr || region.direct != nullptr || sparseHeapCandidate(region)) {
+                if (parent) parent->reason = !region.pending ? "already_ready" : region.mirror ? "mirror" : region.direct ? "provisional_direct" : "sparse_heap";
+                continue;
+            }
+            if (findImport(state, region.begin, region.end) != nullptr) {
+                if (parent) { parent->coverage = "import"; parent->reason = "covered"; }
+                continue;
+            }
+            if (runCovers(importRanges(), region.begin, region.end)) {
+                if (parent) { parent->coverage = "lease_run"; parent->reason = "covered"; }
+                continue;
+            }
+            const auto* joined = importJoined(context, state, region.begin, region.end, importRanges(), straddleJoins && !region.sparse && (region.hostBacked || region.writable));
+            if (parent) parent->coverage = joined ? "joined" : "join_miss";
+            if (parent) parent->reason = "baseline";
         }
     }
     if (space != nullptr && context.hostImportAlignment != 0) {
@@ -7401,12 +7634,14 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         if (!region.pending) continue;
         region.pending = false;
         const auto bytes = region.end - region.begin;
+        auto* outcome = trace ? trace->piece(static_cast<std::size_t>(&region - regions.data())) : nullptr;
         if (region.mirror != nullptr) {
             // A writable sub-range mirror: refreshed here, where waiting for recorded work is allowed.
             // Read-only mirrors are never written back; a writable one is diffed for this sub-range
             // at write-back.
             const auto refreshStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             refreshMirror(*region.mirror, region.begin, bytes);
+            if (outcome) { outcome->path = "mirror_refresh"; outcome->measured = false; }
             if (profile) refreshUs += microsecondsSince(refreshStart);
             continue;
         }
@@ -7460,6 +7695,11 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             if (entry != nullptr && !staged && bindableInPlace(HostImportOffset(*entry, region.begin), addressable)) {
                 region.direct = entry;
                 region.runCut = runImport;
+                if (outcome) {
+                    outcome->path = "direct";
+                    outcome->binding.capture(entry, state.epoch);
+                    outcome->offset = HostImportOffset(*entry, region.begin);
+                }
                 if (runImport && profile) {
                     const auto count = sparseImports.fetch_add(1, std::memory_order_relaxed) + 1;
                     if (count <= 8 || count % 1000 == 0) AgcDriver::ProfilePrint_nid_no_patch("[buffers] sparse heap imported in place: 0x%llx+0x%llx, %d times\n", static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(entry->bytes), count);
@@ -7512,7 +7752,10 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             const auto refreshStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const bool bound = bindSparseMirror(region, importRanges());
             if (profile) refreshUs += microsecondsSince(refreshStart);
-            if (bound) continue;
+            if (bound) {
+                if (outcome) { outcome->path = "sparse_mirror"; outcome->measured = false; }
+                continue;
+            }
         }
         if (region.deviceLocal) {
             // The staging shadow UploadPrepare made cannot take the CPU copy (no host mapping): the
@@ -7531,6 +7774,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     publishIntoMirrors();
     takeHeapReferences();
     ResidentBuffer::FlushChanged(context);
+    if (trace) trace->emit(regions, addressable);
     recordHeapReferences();
     if (!profile) return;
     const auto loopUs = microsecondsSince(loopStart);
@@ -7554,7 +7798,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         AgcDriver::ProfilePrint_nid_no_patch("[resources] guest upload of %zu regions, %.1f MiB (largest %.1f MiB, copied %.1f MiB, addressable %d) took %.0f ms to finish\n", regions.size(), total / 1048576.0, largest / 1048576.0, copied / 1048576.0, addressable ? 1 : 0, ms);
     }
     // Debug aid: APS5_TRACE_BIGBUF lists every copied region of at least 1 MiB.
-    static const bool traceBig = std::getenv("APS5_TRACE_BIGBUF") != nullptr;
+    static const bool traceBig = std::getenv("APS5_TRACE_BIGBUF") != nullptr && !tailTraceRange().end;
     if (traceBig) {
         for (const auto& region : regions) {
             if (region.buffer != nullptr && region.end - region.begin >= (1u << 20u)) std::fprintf(stderr, "[bigbuf] upload 0x%llx+0x%llx writable=%d hostBacked=%d sparse=%d addressable=%d\n", static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(region.end - region.begin), region.writable ? 1 : 0, region.hostBacked ? 1 : 0, region.sparse ? 1 : 0, addressable ? 1 : 0);
@@ -7563,6 +7807,9 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
 }
 
 void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
+    auto* outcome = activeTailTrace && activeTailTrace->owner == this
+        ? activeTailTrace->piece(static_cast<std::size_t>(&region - regions.data())) : nullptr;
+    if (outcome) outcome->phase = activeTailTrace->phase;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto bytes = region.end - region.begin;
     const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | (addressable ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u);
@@ -7602,6 +7849,7 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
             }
             if (unchanged) {
                 region.buffer = std::move(cached);
+                if (outcome) outcome->path = "upload_hit";
                 region.snapshot.clear();
                 static std::atomic<std::uint64_t> hits{0}, hitBytes{0};
                 const auto hit = hits.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -7621,7 +7869,7 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     std::shared_ptr<UploadCopies::Spans> sparseSpans;
     if (compareSparse && cacheable && !addressable && region.sparse && !region.backed.empty() && !uploadGeneration && allocated <= uploadCacheBudget()) {
         sparseSpans = std::make_shared<UploadCopies::Spans>();
-        if (auto cached = refreshSparseUpload(context, {region.begin, allocated, usage}, region.backed, *sparseSpans)) {
+        if (auto cached = refreshSparseUpload(context, {region.begin, allocated, usage}, region.backed, *sparseSpans, outcome)) {
             region.buffer = std::move(cached);
             region.snapshot.clear();
             insertUploaded(context, region.begin, region.backed, allocated, usage, region.buffer, 0, std::move(sparseSpans));
@@ -7631,7 +7879,7 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     }
     // A buffer made by UploadPrepare for a GPU copy that fell back here (its import went) is kept.
     const bool shared = region.buffer == nullptr && !region.hostBacked && !region.writable && !region.sparse && region.bufferEnd == 0 && region.snapshot.size() == bytes;
-    if (shared) region.buffer = snapshotCopy(context, region.begin, region.snapshot, usage);
+    if (shared) region.buffer = snapshotCopy(context, region.begin, region.snapshot, usage, outcome);
     else if (region.buffer == nullptr) region.buffer = std::make_shared<Buffer>(context, static_cast<std::size_t>(allocated), usage);
     const auto readStart = std::chrono::steady_clock::now();
     if (profile) allocateUs.fetch_add(microsecondsSince(allocateStart), std::memory_order_relaxed);
@@ -7663,6 +7911,11 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     else {
         if (!shared) std::memcpy(region.buffer->Bytes().data(), region.snapshot.data(), region.snapshot.size());
         readBytes += region.snapshot.size();
+    }
+    if (outcome && !shared) {
+        outcome->path = region.hostBacked || region.writable ? "guest_copy" : "snapshot_fill";
+        if (region.hostBacked || region.writable) outcome->guestRead += readBytes;
+        outcome->cpuFill += readBytes;
     }
     if (sparseSpans) insertUploaded(context, region.begin, region.backed, allocated, usage, region.buffer, 0, std::move(sparseSpans));
     region.snapshot.clear();
@@ -8130,7 +8383,18 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         recorder->FlushKeyStoresOverlapping(region->begin, static_cast<std::size_t>(region->end - region->begin));
         recorder->FlushStoresOverlapping(region->begin, static_cast<std::size_t>(region->end - region->begin));
     }
-    if (!capture && joinPassShadows(*recorder, copies)) return;
+    const auto tracePiece = [&](const Region* region) -> TailTracePiece* {
+        if (!activeTailTrace || activeTailTrace->owner != this) return nullptr;
+        return activeTailTrace->piece(static_cast<std::size_t>(region - regions.data()));
+    };
+    if (!capture && joinPassShadows(*recorder, copies)) {
+        if (activeTailTrace) {
+            for (const auto* region : copies) {
+                if (auto* outcome = tracePiece(region)) outcome->path = "pass_shadow_hit";
+            }
+        }
+        return;
+    }
     VkAccessFlags covered = 0;
     bool inRun = false;
     std::vector<Recorder::RunAccess> runAccesses;
@@ -8153,6 +8417,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
     for (auto* region : copies) {
         const auto bytes = region->end - region->begin;
         copiedBytes += bytes;
+        auto* outcome = tracePiece(region);
         if (region->buffer == nullptr) {
             // Not made by UploadPrepare (the registry was stale then): made here, under the lock.
             const auto allocateStart = std::chrono::steady_clock::now();
@@ -8176,6 +8441,10 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         if (!pendingWriter && !writable) {
             inputSnapshot = std::make_shared<Buffer>(context, static_cast<std::size_t>(bytes), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
             std::memcpy(inputSnapshot->Bytes().data(), reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes));
+            if (outcome) {
+                outcome->guestRead += bytes;
+                outcome->stageInput += bytes;
+            }
             copySource = inputSnapshot->Handle();
             copyOffset = 0;
             recorder->Keep(inputSnapshot, inputSnapshot->Bytes().size());
@@ -8192,19 +8461,23 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         std::shared_ptr<Buffer> carried;
         if (region->deviceLocal && inputSnapshot == nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0) carried = takeCarriedShadow(context, *recorder, region->begin, region->end);
         if (carried != nullptr) {
+            if (outcome) outcome->path = "carried_shadow_hit";
             carriedShadowCopies.fetch_add(1, std::memory_order_relaxed);
             if (carried->Handle() != region->buffer->Handle()) {
                 CopyBuffer(context, commands, carried->Handle(), 0, region->buffer->Handle(), 0, bytes);
+                if (outcome) { outcome->path = "gpu_carried_copy"; outcome->gpuFill += bytes; }
                 recorder->Keep(carried);
             }
         } else {
             CopyBuffer(context, commands, copySource, copyOffset, region->buffer->Handle(), 0, bytes);
+            if (outcome) { outcome->path = "gpu_copy"; outcome->gpuFill += bytes; }
         }
         if (!expected.empty()) {
             auto readback = std::make_shared<Buffer>(context, expected.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
             recorder->Keep(readback, readback->Bytes().size());
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             CopyBuffer(context, commands, region->buffer->Handle(), 0, readback->Handle(), 0, bytes);
+            if (outcome) outcome->gpuAux += bytes;
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
             recorder->OnComplete([readback, expected = std::move(expected), address, batch] {
                 const auto actual = readback->Bytes();
@@ -8252,6 +8525,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         Recorder::CountBarriers(Recorder::CommandClass::StagingIn);
         for (auto* region : shadowed) {
             CopyBuffer(context, commands, region->buffer->Handle(), 0, region->shadowCopy->Handle(), 0, region->end - region->begin);
+            if (auto* outcome = tracePiece(region)) outcome->gpuAux += region->end - region->begin;
             recorder->Keep(region->shadowCopy);
         }
     }
@@ -9119,7 +9393,7 @@ void GuestBufferMemory::WriteBack() {
             continue;
         }
         Require(region.buffer != nullptr && region.writable && end <= region.end, "write-back range exceeds its GPU owner");
-        static const bool traceBig = std::getenv("APS5_TRACE_BIGBUF") != nullptr;
+        static const bool traceBig = std::getenv("APS5_TRACE_BIGBUF") != nullptr && !tailTraceRange().end;
         if (traceBig && end - begin >= (1u << 20u)) std::fprintf(stderr, "[bigbuf] writeback 0x%llx+0x%llx sparse=%d\n", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin), region.sparse ? 1 : 0);
         if (!region.sparse) {
             const auto first = static_cast<std::size_t>(begin - region.begin);

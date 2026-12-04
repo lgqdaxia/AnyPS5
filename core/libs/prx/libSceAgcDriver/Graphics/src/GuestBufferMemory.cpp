@@ -2271,7 +2271,7 @@ ImportRun windowRun(const HostImports& state, ImportRun run, std::uint64_t begin
 
 const HostImport* peekImport(const HostImports& state, std::uint64_t begin, std::uint64_t end);
 const HostImport* findImport(HostImports& state, std::uint64_t begin, std::uint64_t end);
-const HostImport* importRunAt(const Context& context, HostImports& state, ImportRun run, bool joined, std::uint64_t address, const GuestAllocations::Lease& lease, std::uint64_t end, bool evict, ImportRequester requester);
+const HostImport* importRunAt(const Context& context, HostImports& state, ImportRun run, bool joined, std::uint64_t address, const GuestAllocations::Lease& lease, std::uint64_t end, bool evict, ImportRequester requester, const char** joinGate = nullptr);
 
 std::optional<std::pair<std::uint64_t, std::uint64_t>> desiredRun(const GuestAllocations::Lease& lease, std::uint64_t address, std::uint64_t alignment) {
     const auto limit = importMaxBytes.load(std::memory_order_relaxed);
@@ -2460,15 +2460,26 @@ std::vector<ImportPiece> budgetedImportPieces(const Context& context, HostImport
     return pieces;
 }
 
-const HostImport* importJoined(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, const GuestAllocations::Lease& lease, bool straddling = false) {
+const HostImport* importJoined(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, const GuestAllocations::Lease& lease, bool straddling = false, bool* mayRecover = nullptr, const char** joinGate = nullptr) {
+    if (mayRecover != nullptr) *mayRecover = false;
     if (const auto* low = peekImport(state, begin, begin + 1); low != nullptr && low->joined) begin = low->base;
     if (const auto* high = peekImport(state, end - 1, end); high != nullptr && high->joined) end = high->base + high->bytes;
     auto run = joinedRun(lease, begin, end, straddling);
+    if (joinGate != nullptr) *joinGate = "no_run";
     if (run.ranges.empty()) return nullptr;
+    if (joinGate != nullptr) *joinGate = "cached_failure";
     if (const auto failed = state.failedJoins.find(run.base); failed != state.failedJoins.end() && sameRun(failed->second, run)) return nullptr;
     const auto existing = state.imports.find(run.base);
     const bool existed = existing != state.imports.end() && sameRun(existing->second, run);
-    const auto* entry = importRunAt(context, state, std::move(run), true, begin, lease, end, true, ImportRequester::Join);
+    const auto base = run.base;
+    const auto bytes = run.bytes;
+    if (joinGate != nullptr) *joinGate = "other_import_refusal";
+    const auto* entry = importRunAt(context, state, std::move(run), true, begin, lease, end, true, ImportRequester::Join, joinGate);
+    if (joinGate != nullptr && entry != nullptr) *joinGate = "joined";
+    if (mayRecover != nullptr && entry == nullptr) {
+        const auto limit = importMaxBytes.load(std::memory_order_relaxed);
+        *mayRecover = (limit == 0 || bytes <= limit) && !state.failedJoins.contains(base);
+    }
     if (entry != nullptr && !existed) ++state.epoch;
     return entry;
 }
@@ -2494,7 +2505,7 @@ bool reserveLabelImport(const Context& context, HostImports& state, const GuestA
     return reserved;
 }
 
-const HostImport* importRunAt(const Context& context, HostImports& state, ImportRun run, bool joined, std::uint64_t address, const GuestAllocations::Lease& lease, std::uint64_t end, bool evict, ImportRequester requester) {
+const HostImport* importRunAt(const Context& context, HostImports& state, ImportRun run, bool joined, std::uint64_t address, const GuestAllocations::Lease& lease, std::uint64_t end, bool evict, ImportRequester requester, const char** joinGate) {
     auto& counts = state.counts[static_cast<std::size_t>(requester)];
     const auto base = run.base;
     const auto bytes = run.bytes;
@@ -2502,6 +2513,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const bool stepDown = !joined && run.ranges.size() > 1 && importWindow.load(std::memory_order_relaxed) != 0;
     const auto alignment = context.hostImportAlignment;
     if (joined && (alignment == 0 || base % alignment != 0 || bytes % alignment != 0)) {
+        if (joinGate != nullptr) *joinGate = "alignment";
         failures.insert_or_assign(base, ImportFailure{base, bytes, GuestAllocations::Mapped(run.ranges.begin(), run.ranges.end())});
         return nullptr;
     }
@@ -2510,7 +2522,10 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         return &found->second;
     }
     if (alignment == 0 || base % alignment != 0 || bytes % alignment != 0) return nullptr;
-    if (const auto limit = importMaxBytes.load(std::memory_order_relaxed); limit != 0 && bytes > limit) return nullptr;
+    if (const auto limit = importMaxBytes.load(std::memory_order_relaxed); limit != 0 && bytes > limit) {
+        if (joinGate != nullptr) *joinGate = "allocation_limit";
+        return nullptr;
+    }
     if (const auto failed = failures.find(base); !stepDown && failed != failures.end()) {
         if (sameRun(failed->second, run)) return nullptr;
         failures.erase(failed);
@@ -2519,6 +2534,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const auto containing = std::find_if(run.ranges.begin(), run.ranges.end(), [address](const auto& range) { return address >= range->address && address < range->address + range->bytes; });
     if (const auto remembered = state.evictingRefusals.find({base, bytes}); evict && requester != ImportRequester::Label && !state.mirrorsYield && remembered != state.evictingRefusals.end()) {
         if (remembered->second.joined == joined && evictingRefusalCurrent(state, remembered->second, budget) && sameRun(remembered->second, run)) {
+            if (joinGate != nullptr) *joinGate = "cached_budget";
             ++counts.refused;
             counts.refusedBytes += bytes;
             ++counts.remembered;
@@ -2579,6 +2595,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     }
     const auto evictable = !label && evict && live + bytes > budget ? std::min(evictableBytes(state, base, base + bytes, ready, readyHeld), freed ? std::numeric_limits<std::uint64_t>::max() : immediate ? allowance - retired - replaced : 0) : 0;
     if (!label && live + bytes > budget + evictable) {
+        if (joinGate != nullptr) *joinGate = "budget";
         if (state.heapRetrying && !immediate && !joined && state.heapOwedBytes == 0) {
             auto idleReady = std::numeric_limits<std::uint64_t>::max();
             auto idleReadyHeld = std::numeric_limits<std::uint64_t>::max();
@@ -2619,7 +2636,10 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         return nullptr;
     }
     const UntrappedImport untrapped(base, bytes);
-    if (!untrapped.Held()) return nullptr;
+    if (!untrapped.Held()) {
+        if (joinGate != nullptr) *joinGate = "untrapped_access_unavailable";
+        return nullptr;
+    }
     if (!label && live + bytes > budget) retireLeastRecent(context, state, lease, live + bytes - budget, base, base + bytes);
     ImportConstruction owner(context, base, bytes);
     auto& entry = owner.entry;
@@ -3312,6 +3332,7 @@ struct TailTraceParent {
     TailWord begin, end;
     bool hostBacked, writable, sparse;
     const char* coverage = "unchecked";
+    const char* joinGate = "not_attempted";
     const char* decision = "skipped";
     const char* reason = "no_import_prepass";
     TailWord cut = 0;
@@ -3404,9 +3425,9 @@ struct TailTraceUpload {
             const auto& r = regions[i];
             if (!slot.tail) std::fprintf(stderr,
                 "[import-tail] decision frame=%llu upload=%llu parent=%zu begin=0x%llx end=0x%llx addressable=%d hostBacked=%d writable=%d sparse=%d "
-                "first=0x%llx-0x%llx last=0x%llx-0x%llx epoch=%llu coverage=%s split=%s reason=%s cut=0x%llx\n",
+                "first=0x%llx-0x%llx last=0x%llx-0x%llx epoch=%llu coverage=%s split=%s reason=%s cut=0x%llx join_gate=%s\n",
                 frame, upload, slot.parent, p.begin, p.end, addressable, p.hostBacked, p.writable, p.sparse,
-                p.first.begin, p.first.end, p.last.begin, p.last.end, p.last.epoch, p.coverage, p.decision, p.reason, p.cut);
+                p.first.begin, p.first.end, p.last.begin, p.last.end, p.last.epoch, p.coverage, p.decision, p.reason, p.cut, p.joinGate);
             const auto& outcome = slot.tail ? p.tail : p.head;
             const char* path = outcome.path ? outcome.path : r.mirror ? "bound_mirror" :
                                r.direct ? "bound_direct" : r.buffer ? "prebound_buffer" : "unresolved";
@@ -7517,7 +7538,7 @@ void GuestBufferMemory::completeSpaceWrites() const {
     }
 }
 
-bool GuestBufferMemory::splitImportedTail(std::size_t index, const HostImport& first, const HostImport& last) {
+bool GuestBufferMemory::splitImportedTail(std::size_t index, const HostImport& first, const HostImport& last, std::uint64_t retryEpoch) {
     auto& region = regions[index];
     auto* trace = activeTailTrace && activeTailTrace->owner == this ? activeTailTrace : nullptr;
     const auto reject = [&](const char* reason, TailWord cut = 0) {
@@ -7551,6 +7572,11 @@ bool GuestBufferMemory::splitImportedTail(std::size_t index, const HostImport& f
         cut = extended + alignment;
     }
     if (cut == last.base || !bindableInPlace(HostImportOffset(last, cut), true)) return reject("no_advance_or_unbindable", cut);
+
+    if (retryEpoch != 0 && (first.wholeReadTail.lock() != last.ranges.front() || first.wholeReadEnd < region.end)) {
+        region.tailReadEpoch = retryEpoch;
+        return reject("retry_whole", cut);
+    }
 
     Region tail{cut, region.end, region.writable, {}, nullptr};
     tail.hostBacked = true;
@@ -7654,9 +7680,11 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
                 if (parent) { parent->coverage = "lease_run"; parent->reason = "covered"; }
                 continue;
             }
-            const auto* joined = importJoined(context, state, region.begin, region.end, importRanges(), straddleJoins && !region.sparse && (region.hostBacked || region.writable));
+            const bool maySplit = addressable && space == nullptr && region.hostBacked && !region.sparse && !region.sparseHeap && region.buffer == nullptr && !region.overlay;
+            bool joinMayRecover = false;
+            const auto* joined = importJoined(context, state, region.begin, region.end, importRanges(), straddleJoins && !region.sparse && (region.hostBacked || region.writable), maySplit ? &joinMayRecover : nullptr, parent ? &parent->joinGate : nullptr);
             if (parent) parent->coverage = joined ? "joined" : "join_miss";
-            if (joined != nullptr || !addressable || space != nullptr || !region.hostBacked || region.sparse || region.sparseHeap || region.buffer != nullptr || region.overlay) {
+            if (joined != nullptr || !maySplit) {
                 if (parent) parent->reason = joined ? "joined" : !addressable ? "descriptor" : space ? "cached_space" :
                     !region.hostBacked ? "not_host_backed" : region.sparse ? "sparse" : region.sparseHeap ? "sparse_heap" : region.buffer ? "has_buffer" : "overlay";
                 continue;
@@ -7668,7 +7696,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
                 parent->last.capture(last, state.epoch);
                 parent->reason = "missing_endpoint";
             }
-            if (first != nullptr && last != nullptr && splitImportedTail(index, *first, *last)) ++index;
+            if (first != nullptr && last != nullptr && splitImportedTail(index, *first, *last, joinMayRecover ? state.epoch : 0)) ++index;
         }
     }
     if (space != nullptr && context.hostImportAlignment != 0) {
@@ -7877,6 +7905,21 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     }
 }
 
+static void noteWholeTailRead(const Context& context, std::uint64_t epoch, std::uint64_t begin, std::uint64_t end) {
+    auto& state = Imports();
+    std::lock_guard lock(state.mutex);
+    if (state.device != context.device || state.epoch != epoch) return;
+    const auto* first = peekImport(state, begin, begin + 1);
+    const auto* last = peekImport(state, end - 1, end);
+    if (first == nullptr || last == nullptr || first->base + first->bytes != last->base || last->ranges.size() != 1) return;
+    if (first->wholeReadTail.lock() != last->ranges.front()) {
+        first->wholeReadTail = last->ranges.front();
+        first->wholeReadEnd = end;
+    } else {
+        first->wholeReadEnd = std::max(first->wholeReadEnd, end);
+    }
+}
+
 void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     auto* outcome = activeTailTrace && activeTailTrace->owner == this
         ? activeTailTrace->piece(static_cast<std::size_t>(&region - regions.data())) : nullptr;
@@ -7960,9 +8003,11 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
         // Only ranges a descriptor may write need the copy the write-back diffs against; the
         // registered ranges of an address-based shader are read-only to it (AddressRanges).
         if (!region.sparse) {
-            GuestMemory::Read(region.begin, region.buffer->Bytes());
-            readBytes += region.buffer->Bytes().size();
-            if (written) region.uploaded.assign(region.buffer->Bytes().begin(), region.buffer->Bytes().end());
+            const auto target = region.buffer->Bytes();
+            GuestMemory::Read(region.begin, target);
+            if (region.tailReadEpoch != 0) noteWholeTailRead(context, region.tailReadEpoch, region.begin, region.begin + target.size());
+            readBytes += target.size();
+            if (written) region.uploaded.assign(target.begin(), target.end());
         } else {
             // `uploaded` holds the backed pieces back to back.
             const auto target = region.buffer->Bytes().first(static_cast<std::size_t>(allocated));

@@ -52,6 +52,8 @@ struct HostImport {
     std::uint32_t memoryType = std::numeric_limits<std::uint32_t>::max();
     std::uint64_t backingSerial = 0;
     mutable std::uint64_t spaceSerial = 0;
+    mutable std::weak_ptr<const GuestAllocations::Range> wholeReadTail {};
+    mutable std::uint64_t wholeReadEnd = 0;
 };
 
 inline VkDeviceSize HostImportOffset(const HostImport& import, std::uint64_t address) {
@@ -620,6 +622,7 @@ private:
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
         std::shared_ptr<void> passShadow;
+        std::uint64_t tailReadEpoch = 0;
     };
 
     // How [begin, end) lies against the space's base regions.
@@ -653,7 +656,7 @@ private:
     void addDescriptorRegion(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool readOnly);
     static bool servesView(const Region& region, std::uint64_t view);
     static bool sparseHeapCandidate(const Region& region);
-    bool splitImportedTail(std::size_t index, const HostImport& first, const HostImport& last);
+    bool splitImportedTail(std::size_t index, const HostImport& first, const HostImport& last, std::uint64_t retryEpoch);
     bool bindSparseMirror(Region& region, const GuestAllocations::Lease& lease);
     // Gives a region a buffer of its own with its bytes (guest memory for host-backed and writable
     // ranges, plus the write-back's reference copy for a range a descriptor writes; else its snapshot).
